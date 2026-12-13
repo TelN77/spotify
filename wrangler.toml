@@ -1,0 +1,29 @@
+# クラウド版(Cloudflare Workers 無料プラン)の設定
+# デプロイ手順は README の「クラウド版(PC不要)」を参照
+
+name = "jam-queue"
+main = "worker/index.js"
+compatibility_date = "2025-11-01"
+
+# 画面(HTML/CSS/JS)はそのまま配信する。API等はWorkerが処理する
+[assets]
+directory = "./public"
+
+# 部屋の状態(リクエスト待ちの曲・ログイン情報など)を保存する場所
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "JamRoomDO"
+
+# 無料プランでは SQLite 版の Durable Object しか使えない
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["JamRoomDO"]
+
+[vars]
+# 再生中のポーリング間隔(ミリ秒)
+POLL_INTERVAL_MS = "3000"
+
+# 以下は秘密情報なので、ここには書かずに次のコマンドで登録する:
+#   npx wrangler secret put SPOTIFY_CLIENT_ID
+#   npx wrangler secret put SPOTIFY_CLIENT_SECRET
+#   npx wrangler secret put ACCESS_CODE

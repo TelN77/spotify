@@ -5,7 +5,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/parse.test.js && node test/player.test.js"
+    "test": "node test/parse.test.js && node test/player.test.js && node test/room.test.js",
+    "test:pc": "node test/worker.e2e.js --pc",
+    "test:worker": "node test/worker.e2e.js",
+    "deploy": "wrangler deploy"
   },
   "engines": {
     "node": ">=18"
@@ -13,5 +16,8 @@
   "dependencies": {
     "dotenv": "^16.4.5",
     "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
   }
 }

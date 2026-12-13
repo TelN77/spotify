@@ -8,7 +8,7 @@
  */
 
 const assert = require('assert');
-const { extractTracks, playlistTrackCount, parsePlaylistId } = require('../server.js');
+const { extractTracks, playlistTrackCount, parsePlaylistId } = require('../core/room.js');
 
 let failures = 0;
 function test(name, fn) {

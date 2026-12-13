@@ -129,8 +129,28 @@ function installFakeFetch(player) {
 
 // ---------------------------------------------------------------------------
 
-const server = require('../server.js');
-const { pollTick, _state } = server;
+const { JamRoom } = require('../core/room.js');
+
+// テストごとに新しい部屋を作る(PC版・クラウド版の共通ロジックを直接検証する)
+let room = null;
+const quietLog = { log() {}, warn() {}, error() {} };
+const pollTick = () => room.pollTick();
+const _state = {
+  setTokens: (t) => {
+    room.tokens = t;
+    room.hostProfile = { id: 'host', display_name: 'Host' };
+  },
+  setFallback: (f) => {
+    room.fallback = f;
+  },
+  addPending: (t) => {
+    room.pending.push(t);
+  },
+  get: () => ({ pending: room.pending, queuedTrack: room.queuedTrack, history: room.history }),
+  reset: () => {
+    room = new JamRoom({ clientId: 'id', clientSecret: 'secret', log: quietLog });
+  },
+};
 
 let addSeq = 0;
 function req(name, user, clientId) {

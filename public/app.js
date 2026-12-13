@@ -23,9 +23,52 @@ function countLabel(count) {
   return typeof count === 'number' && count > 0 ? count + '曲' : 'プレイリスト';
 }
 
-async function jsonFetch(url, opts) {
-  const res = await fetch(url, opts);
+// ---------------------------------------------------------------------------
+// 合言葉(クラウド版で、URLを知っているだけの人が操作できないようにする)
+// ---------------------------------------------------------------------------
+
+let accessCode = localStorage.getItem('jam.code') || '';
+
+/** 画面遷移するリンク(ログイン等)に合言葉を付ける */
+function withCode(url) {
+  if (!accessCode) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'code=' + encodeURIComponent(accessCode);
+}
+
+let codeWaiters = [];
+function showCodeModal(wrong) {
+  $('code-modal').classList.remove('hidden');
+  $('code-error').classList.toggle('hidden', !wrong);
+  $('code-input').value = '';
+  $('code-input').focus();
+  return new Promise((resolve) => codeWaiters.push(resolve));
+}
+
+$('code-save').addEventListener('click', () => {
+  const v = $('code-input').value.trim();
+  if (!v) return;
+  accessCode = v;
+  localStorage.setItem('jam.code', accessCode);
+  $('code-modal').classList.add('hidden');
+  const waiters = codeWaiters;
+  codeWaiters = [];
+  waiters.forEach((resolve) => resolve());
+});
+$('code-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('code-save').click();
+});
+
+async function jsonFetch(url, opts = {}) {
+  const res = await fetch(url, {
+    ...opts,
+    headers: { ...(opts.headers || {}), 'x-access-code': accessCode },
+  });
   const json = await res.json().catch(() => ({}));
+  if (res.status === 401 && json.needCode) {
+    // 合言葉が未入力・間違い → 入力してもらってからやり直す
+    await showCodeModal(!!accessCode);
+    return jsonFetch(url, opts);
+  }
   if (!res.ok) throw new Error(json.error || 'エラーが発生しました');
   return json;
 }
@@ -83,7 +126,7 @@ async function loadGuestStatus() {
 function connectHtml() {
   return `
     <p class="muted">自分のSpotifyアカウントと連携すると、お気に入りや自分のプレイリストから曲を選べます。</p>
-    <a class="btn btn-primary" href="/login?role=guest&clientId=${clientId}">Spotifyと連携する</a>`;
+    <a class="btn btn-primary" href="${esc(withCode('/login?role=guest&clientId=' + clientId))}">Spotifyと連携する</a>`;
 }
 
 function renderConnectAreas() {
@@ -111,16 +154,52 @@ if (location.hash === '#connected') {
 
 let state = null;
 
-function connect() {
-  const es = new EventSource('/api/events');
+function applyState(s) {
+  state = s;
+  render();
+}
+
+/**
+ * ライブ配信(SSE)で状態を受け取る。
+ * 合言葉の確認を兼ねて最初に一度 /api/state を取り、つながらない環境では
+ * 数秒おきの取得(ポーリング)に切り替える。
+ */
+let pollTimer = null;
+async function connect() {
+  try {
+    applyState(await jsonFetch('/api/state'));
+  } catch {
+    setTimeout(connect, 3000);
+    return;
+  }
+  const es = new EventSource(withCode('/api/events'));
+  let gotMessage = false;
+  const fallbackTimer = setTimeout(() => {
+    if (!gotMessage) {
+      es.close();
+      startPolling();
+    }
+  }, 8000);
   es.onmessage = (e) => {
-    state = JSON.parse(e.data);
-    render();
+    gotMessage = true;
+    clearTimeout(fallbackTimer);
+    applyState(JSON.parse(e.data));
   };
   es.onerror = () => {
     es.close();
-    setTimeout(connect, 3000);
+    clearTimeout(fallbackTimer);
+    if (gotMessage) setTimeout(connect, 3000);
+    else startPolling();
   };
+}
+
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(async () => {
+    try {
+      applyState(await jsonFetch('/api/state'));
+    } catch { /* 次回に再試行 */ }
+  }, 3000);
 }
 connect();
 
@@ -253,8 +332,12 @@ function render() {
   if (state.authorized) {
     auth.innerHTML = `<div class="muted">✅ Spotify連携済み${state.host ? '（' + esc(state.host) + '）' : ''}</div>`;
   } else {
-    auth.innerHTML = `<a class="btn btn-primary" href="/login">Spotifyでログイン（ホストのみ）</a>
-      <div class="muted" style="margin-top:8px">※ この操作はサーバーを動かしているPC上のブラウザで行ってください</div>`;
+    auth.innerHTML = `<a class="btn btn-primary" href="${esc(withCode('/login'))}">Spotifyでログイン（ホストのみ）</a>
+      <div class="muted" style="margin-top:8px">${
+        location.protocol === 'https:'
+          ? '※ 音楽を流すSpotifyアカウントの持ち主（ホスト）だけが押してください'
+          : '※ この操作はサーバーを動かしているPC上のブラウザ（http://127.0.0.1:8888）で行ってください'
+      }</div>`;
   }
   $('playlist-info').textContent = state.fallback
     ? `設定中: ${state.fallback.name}（${state.fallback.count}曲）`

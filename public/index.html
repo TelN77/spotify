@@ -113,6 +113,17 @@
     </div>
   </div>
 
+  <!-- 合言葉入力モーダル(クラウド版で合言葉を設定している場合) -->
+  <div id="code-modal" class="modal hidden">
+    <div class="modal-box">
+      <h2>合言葉</h2>
+      <p class="muted">ホストから教えてもらった合言葉を入れてください</p>
+      <p id="code-error" class="muted hidden" style="color:#ff9d9a">合言葉が違います</p>
+      <input type="text" id="code-input" maxlength="64" autocomplete="off" placeholder="合言葉">
+      <button id="code-save" class="btn btn-primary">入る</button>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

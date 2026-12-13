@@ -20,13 +20,25 @@ Spotify公式のJamは「次に再生」を全員が触れる反面、同じ人�
 ## 仕組み
 
 ```
-友人のスマホ ──(Wi-Fi)──> このサーバー(PC等で起動) ──(Spotify Web API)──> ホストのSpotify再生
-   検索・リクエスト          順番の交通整理                  常に次の1曲をキューへ投入
+友人のスマホ ──(インターネット)──> このアプリ ──(Spotify Web API)──> ホストのSpotify再生
+   検索・リクエスト                順番の交通整理        常に次の1曲をキューへ投入
 ```
 
 - ホストがSpotifyにログインします(**Premium必須**。キュー操作APIがPremium限定のため)
-- サーバーはホストの再生状態を数秒おきに監視し、**キューが空になったらすぐ「次に流すべき1曲」を投入**します。つまり常に次の1曲が用意された状態が保たれます
+- アプリはホストの再生状態を数秒おきに監視し、**キューが空になったらすぐ「次に流すべき1曲」を投入**します。つまり常に次の1曲が用意された状態が保たれます
 - 投入するのは常に1曲だけなので、後から他の人がリクエストしても2曲目以降として正しく割り込めます
+
+### 動かし方は2通り
+
+| | クラウド版(おすすめ) | PC版 |
+|---|---|---|
+| 置き場所 | Cloudflare Workers(無料プラン) | 自宅のPC |
+| 費用 | **無料**(クレジットカード登録不要) | 無料 |
+| PCの電源 | **最初の設定時だけ必要。その後は切ってOK** | 使う間ずっと必要 |
+| 友人のアクセス | どこからでもスマホで開ける(HTTPS) | 同じWi-Fiから(外からはトンネルが必要) |
+| ゲストのお気に入り/プレイリスト連携 | そのまま使える | HTTPS化(トンネル)が必要 |
+
+中身の交通整理ロジックは共通です(`core/room.js`)。
 
 ### 順番の確定タイミング
 
@@ -38,7 +50,65 @@ Spotify公式のJamは「次に再生」を全員が触れる反面、同じ人�
 - それでも想定外の曲が流れ始めた場合は、サーバーが数秒以内に検知して正しい曲へ繋ぎ直します
 - リクエストが1件も無いときにホストが手動で曲を選んだ場合は、その選曲を尊重します
 
-## セットアップ
+## セットアップ(クラウド版・おすすめ)
+
+PCは**最初の設定のときだけ**使います。終わったらPCの電源を切っても動き続けます。
+
+### 1. Cloudflareのアカウントを作る(無料)
+
+https://dash.cloudflare.com/sign-up でメールアドレスとパスワードを登録するだけです。**クレジットカードは不要**で、無料プランのまま使えます。
+
+### 2. アプリをCloudflareに置く
+
+PCのPowerShell(またはターミナル)で、このフォルダに移動してから1行ずつ実行します。
+
+```bash
+git pull
+npm install
+npx wrangler login
+npx wrangler deploy
+```
+
+- `wrangler login` でブラウザが開くので、Cloudflareにログインして「Allow」を押す
+- `wrangler deploy` で「workers.dev のサブドメインを登録するか」と聞かれたら Yes にして、好きな英数字の名前を入力
+- 最後に `https://jam-queue.<あなたの名前>.workers.dev` というURLが表示されます。**これがアプリのURLです**(メモしておく)
+
+### 3. 秘密の値を登録する
+
+1行ずつ実行し、それぞれ聞かれたら値を貼り付けてEnter(画面には表示されません)。
+
+```bash
+npx wrangler secret put SPOTIFY_CLIENT_ID
+npx wrangler secret put SPOTIFY_CLIENT_SECRET
+npx wrangler secret put ACCESS_CODE
+```
+
+- `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`: PC版で `.env` に書いていたのと同じ値(Spotify Dashboardで確認できます)
+- `ACCESS_CODE`: **合言葉**。好きな言葉を決めて入力。URLを知っていても、合言葉を知らない人は使えません
+
+### 4. Spotify DashboardにURLを登録する
+
+1. https://developer.spotify.com/dashboard でアプリを開き、Settings → Edit
+2. **Redirect URIs** に `https://jam-queue.<あなたの名前>.workers.dev/callback` を追加して Save
+   (手順2で表示されたURLの最後に `/callback` を付けたもの)
+
+### 5. 使い始める
+
+1. スマホでアプリのURLを開き、合言葉を入力
+2. 「⚙️ ホスト設定」→「Spotifyでログイン」(**ホストだけ**。音楽を流すアカウントで)
+3. 同じく「ホスト設定」で、誰もリクエストしていない時に流す**プレイリスト**を選ぶ
+4. ホストのSpotifyアプリで何か1曲再生を始める。あとは自動です
+5. 友人には **URLと合言葉** を送るだけ。Wi-Fiが別でも、離れた場所からでも使えます
+
+> アプリを更新するとき(`git pull` で新しいバージョンを取ってきたとき)は `npx wrangler deploy` をもう一度実行するだけです。ログイン状態や設定はそのまま残ります。
+
+### 無料プランの範囲について
+
+Cloudflareの無料プランには1日あたりの上限(リクエスト10万回など)がありますが、このアプリは再生中でも数秒に1回の確認しかしないため、**1日中流しっぱなしでも上限内**に収まります。万一上限を超えても料金は発生せず、その日の残りが止まるだけです(翌日リセット)。しばらく誰も使わず再生も止まっていると自動で休止し、誰かがページを開けば再開します。
+
+## セットアップ(PC版)
+
+自宅PCでサーバーを動かす方法です。クラウド版を使う場合は不要です。
 
 ### 1. Spotify Developerアプリの作成(初回のみ)
 
@@ -73,13 +143,14 @@ npm start
 - 友人はホストと同じWi-Fiに繋ぎ、スマホのブラウザで `http://<サーバーPCのLAN IP>:8888` を開くだけ
   - LAN IPは `ipconfig`(Windows) / `ip addr`(Linux) / `ifconfig`(Mac) で確認
 - 初回に名前を入力してもらえば、検索タブから「＋」を押すだけでリクエスト完了
+- `.env` に `ACCESS_CODE=好きな言葉` を書いておくと合言葉を知っている人しか使えなくなります(任意)
 
-### 5. ゲストが「お気に入り」「マイプレイリスト」から選べるようにする(任意)
+## ゲストが「お気に入り」「マイプレイリスト」から選べるようにする(任意)
 
-ゲストが自分のSpotifyアカウントを連携する場合、2つ準備が必要です:
+ゲストが自分のSpotifyアカウントを連携する場合、次の準備が必要です:
 
-1. **HTTPSでのアクセス経路**
-   SpotifyのOAuthは `127.0.0.1` 以外では **HTTPSのRedirect URIしか許可されません**。LANの `http://192.168.x.x` からは連携できないため、[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) や [cloudflared tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 等でサーバーをHTTPS公開し、そのURL(例 `https://xxxx.trycloudflare.com`)を全員に共有してください。
+1. **HTTPSでのアクセス経路**(クラウド版は最初からHTTPSなので不要)
+   PC版の場合、SpotifyのOAuthは `127.0.0.1` 以外では **HTTPSのRedirect URIしか許可されません**。LANの `http://192.168.x.x` からは連携できないため、[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) や [cloudflared tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) 等でサーバーをHTTPS公開し、そのURL(例 `https://xxxx.trycloudflare.com`)を全員に共有してください。
    Dashboardの **Redirect URIs** に `https://<そのドメイン>/callback` を追加登録します(Redirect URIはアクセス元URLから自動で決まるので、.envの変更は不要)。
 2. **Development modeのユーザー登録**
    Spotifyアプリが審査前(Development mode)の間は、DashboardのUser Managementに**連携するゲストのSpotifyアカウントのメールアドレスを登録**しておく必要があります(2026年2月以降に作成したアプリは最大5人)。
@@ -114,15 +185,25 @@ npm start
 
 参考: [February 2026 Web API Dev Mode Changes](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide) / [Update on Developer Access and Platform Security](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security)
 
+### クラウド版で「合言葉が違います」と出続ける
+
+`npx wrangler secret put ACCESS_CODE` で登録した値と同じものを入力してください。忘れた場合は同じコマンドで登録し直せます。
+
+### クラウド版でホストのログイン後にSpotifyのエラー画面になる
+
+Spotify Dashboardの Redirect URIs に `https://jam-queue.<あなたの名前>.workers.dev/callback` が登録されているか確認してください(`https://` と末尾の `/callback` まで完全一致が必要)。
+
 ### 動作確認
 
 実機のSpotifyなしで、再生の交通整理ロジックを検証できます:
 
 ```bash
-npm test
+npm test             # 交通整理ロジックの単体テスト
+npm run test:worker  # クラウド版をCloudflareと同じ実行環境でローカル起動して通しテスト
+npm run test:pc      # PC版を起動して通しテスト
 ```
 
-偽のSpotifyプレイヤーを使って「重複投入しないか」「同じ人の曲が連続しないか」「同じ曲を指定しても無限ループしないか」などを自動チェックします。
+偽のSpotifyプレイヤーを使って「重複投入しないか」「同じ人の曲が連続しないか」「同じ曲を指定しても無限ループしないか」「画面を閉じていても再生が進むか」「再起動してもログインが残るか」などを自動チェックします。
 
 ## 制限・注意点
 
@@ -132,13 +213,15 @@ npm test
 - 友人がSpotifyアプリのJam/キューから直接曲を追加すると、このアプリからは見えないため交通整理の対象外になります。**曲の追加はこのWebアプリ経由に統一**してください
 - ホストはSpotify **Premium** が必要です(ゲストは連携する場合でもFreeでOK)
 - みんなで同じ音を聴く方法は自由です: スピーカーで流す、公式Jamに参加して各自のデバイスで聴く、など(Jam併用の場合も曲の追加はこのアプリから)
-- このアプリ自体に認証は無いので、トンネル等でインターネット公開する場合はURLを知っている人だけに共有してください
+- インターネットに公開する場合(クラウド版・トンネル利用時)は、**合言葉(ACCESS_CODE)を設定**し、URLと合言葉は一緒に遊ぶ人だけに共有してください
 
 ## 主なファイル
 
 | ファイル | 役割 |
 |---|---|
-| `server.js` | Expressサーバー。OAuth(ホスト/ゲスト)、再生監視ループ、手動スキップ補正、交通整理ロジック、SSE配信 |
+| `core/room.js` | 交通整理の本体(共通)。OAuth(ホスト/ゲスト)、再生監視、手動スキップ補正、順番決め、API処理 |
+| `worker/index.js` `wrangler.toml` | クラウド版(Cloudflare Workers + Durable Objects)の入れ物 |
+| `server.js` | PC版(Express)の入れ物 |
 | `public/index.html` `app.js` `style.css` | スマホ向けWeb UI(検索/お気に入り/プレイリスト、リクエスト並べ替え、再生状況のライブ表示) |
-| `.env.example` | 環境変数のテンプレート |
-| `data/` | トークン(ホスト・ゲスト)とプレイリスト設定の保存先(git管理外) |
+| `.env.example` | PC版の環境変数のテンプレート |
+| `data/` | PC版のトークン(ホスト・ゲスト)とプレイリスト設定の保存先(git管理外) |

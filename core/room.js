@@ -1,0 +1,1030 @@
+'use strict';
+
+/**
+ * Jam Queue Manager の中核ロジック。
+ *
+ * PC版(server.js / Node + Express)とクラウド版(worker/ / Cloudflare Workers)の
+ * 両方から使う。どちらでも動くよう、使うのは fetch / URLSearchParams / btoa /
+ * crypto.randomUUID などWeb標準のAPIだけにしている(Node固有のモジュールは使わない)。
+ *
+ * 実行環境ごとに違う部分はコンストラクタで受け取る:
+ *   - onChange()       状態が変わったとき(画面へのライブ配信用)
+ *   - onPersist()      保存すべき状態が変わったとき
+ *   - schedulePoll(ms) 「少し後にもう一度ポーリングしてほしい」という依頼
+ */
+
+const DEFAULT_ACCOUNTS_BASE = 'https://accounts.spotify.com';
+const DEFAULT_API_BASE = 'https://api.spotify.com/v1';
+
+const HOST_SCOPES = [
+  'user-read-playback-state',
+  'user-modify-playback-state',
+  'playlist-read-private',
+  'playlist-read-collaborative',
+].join(' ');
+
+const GUEST_SCOPES = [
+  'user-library-read',
+  'playlist-read-private',
+  'playlist-read-collaborative',
+].join(' ');
+
+/** 検索結果の最大件数。2026年2月の仕様変更で上限が10件に引き下げられた */
+const SEARCH_LIMIT = 10;
+/** 「次に再生」に見せるフォールバックプレイリストの曲数 */
+const FALLBACK_PREVIEW_COUNT = 6;
+/** OAuthの state の有効期限 */
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// 純粋関数(テストしやすいよう単体で公開する)
+// ---------------------------------------------------------------------------
+
+function trackInfo(t) {
+  return {
+    uri: t.uri,
+    trackId: t.id,
+    name: t.name,
+    artists: (t.artists || []).map((a) => a.name).join(', '),
+    image:
+      t.album && t.album.images && t.album.images.length
+        ? t.album.images[t.album.images.length - 1].url
+        : null,
+    imageLarge: t.album && t.album.images && t.album.images.length ? t.album.images[0].url : null,
+    durationMs: t.duration_ms,
+  };
+}
+
+/** 再帰探索で拾ってはいけない入れ子(同じ曲を重複して数えてしまう) */
+const TRACK_SCAN_SKIP_KEYS = new Set(['linked_from', 'linked_track', 'restrictions', 'album']);
+
+/**
+ * 応答の中からトラックらしきオブジェクトを再帰的に集める。
+ * Spotifyの仕様変更でページングの形(items[].track / items[] / data[] 等)が
+ * 変わっても曲を取りこぼさないよう、キー名に依存せず uri を手掛かりに探す。
+ */
+function collectTrackObjects(node, out = [], depth = 0) {
+  if (!node || depth > 6) return out;
+  if (Array.isArray(node)) {
+    for (const n of node) collectTrackObjects(n, out, depth + 1);
+    return out;
+  }
+  if (typeof node !== 'object') return out;
+  if (typeof node.uri === 'string' && node.uri.startsWith('spotify:track:')) {
+    out.push(node);
+    return out; // トラックの内部までは降りない
+  }
+  for (const key of Object.keys(node)) {
+    if (TRACK_SCAN_SKIP_KEYS.has(key)) continue;
+    collectTrackObjects(node[key], out, depth + 1);
+  }
+  return out;
+}
+
+/** ページング応答からトラック配列を取り出す */
+function extractTracks(page) {
+  return collectTrackObjects(page).map(trackInfo);
+}
+
+/**
+ * 自分が読み取れるプレイリストだけに絞る。
+ * 2026年2月の仕様変更で、開発モードのアプリは「自分が作成者または共同編集者」の
+ * プレイリストしか曲を取得できない。他人のものは一覧に出しても必ず失敗するため隠す。
+ */
+function ownPlaylistsOnly(items, userId) {
+  const list = (items || []).filter(Boolean);
+  if (!userId) return list;
+  return list.filter((p) => (p.owner && p.owner.id === userId) || p.collaborative === true);
+}
+
+/** 一覧APIの応答からプレイリストの曲数を推測する(仕様変更でフィールド名が揺れるため) */
+function playlistTrackCount(p) {
+  const candidates = [
+    p && p.tracks && p.tracks.total,
+    p && p.track_count,
+    p && p.total_tracks,
+    p && p.tracks && Array.isArray(p.tracks.items) ? p.tracks.items.length : undefined,
+  ];
+  const n = candidates.find((v) => typeof v === 'number' && v > 0);
+  return typeof n === 'number' ? n : null;
+}
+
+function parsePlaylistId(input) {
+  if (!input) return null;
+  const m = String(input).match(/playlist[/:]([A-Za-z0-9]+)/);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9]{16,}$/.test(String(input).trim())) return String(input).trim();
+  return null;
+}
+
+/**
+ * 次に流す1曲を選ぶ。
+ *  - 各ユーザーの最も古い(=並び順が先頭の)リクエストが候補
+ *  - 最後に自分の曲が流れてから一番時間が経っているユーザーを優先(ラウンドロビン)
+ *  - 直前と同じユーザーは、他にリクエストしている人がいる限り選ばない
+ */
+function pickFrom(pendingList, lastBy, lastPlayedMap) {
+  if (!pendingList.length) return null;
+  const sorted = [...pendingList].sort((a, b) => a.addedAt - b.addedAt);
+  const byUser = new Map();
+  for (const t of sorted) {
+    if (!byUser.has(t.addedBy)) byUser.set(t.addedBy, []);
+    byUser.get(t.addedBy).push(t);
+  }
+  const users = [...byUser.keys()].sort((a, b) => {
+    const la = lastPlayedMap[a] || 0;
+    const lb = lastPlayedMap[b] || 0;
+    if (la !== lb) return la - lb;
+    return byUser.get(a)[0].addedAt - byUser.get(b)[0].addedAt;
+  });
+  const chosen = users.find((u) => u !== lastBy) ?? users[0];
+  return byUser.get(chosen)[0];
+}
+
+/** 文字列の比較で処理時間から一致度が漏れないようにする */
+function safeEqual(a, b) {
+  const x = String(a || '');
+  const y = String(b || '');
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    diff |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const json = (body, status = 200) => ({ status, json: body });
+const htmlPage = (status, message) => ({
+  status,
+  html:
+    '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    `<body style="font-family:sans-serif;background:#121212;color:#fff;padding:24px">${message}` +
+    '<p><a href="/" style="color:#1db954">戻る</a></p></body>',
+});
+
+// ---------------------------------------------------------------------------
+// JamRoom 本体
+// ---------------------------------------------------------------------------
+
+class JamRoom {
+  constructor(opts = {}) {
+    this.clientId = opts.clientId || '';
+    this.clientSecret = opts.clientSecret || '';
+    this.accessCode = opts.accessCode || '';
+    this.fixedRedirectUri = opts.fixedRedirectUri || '';
+    this.accountsBase = opts.accountsBase || DEFAULT_ACCOUNTS_BASE;
+    this.apiBase = opts.apiBase || DEFAULT_API_BASE;
+    this.maxPlaylistTracks = opts.maxPlaylistTracks || 500;
+    this.fetch = opts.fetch || ((...a) => globalThis.fetch(...a));
+    this.log = opts.log || console;
+    this.onChange = opts.onChange || (() => {});
+    this.onPersist = opts.onPersist || (() => {});
+    this.schedulePoll = opts.schedulePoll || (() => {});
+    this.now = opts.now || (() => Date.now());
+
+    // ---- 保存対象の状態 ----
+    this.tokens = null; // ホスト: { access_token, refresh_token, expires_at }
+    this.guests = {}; // ゲストのSpotify連携 clientId → { access_token, ..., name, id }
+    this.pending = []; // リクエスト待ちの曲
+    this.queuedTrack = null; // Spotifyのキューに投入済みで、まだ再生が始まっていない曲
+    this.lastPlayedBy = null; // 直近に再生された曲の追加者(プレイリスト曲は null)
+    this.userLastPlayedAt = {}; // ユーザーごとの最終再生時刻(ラウンドロビン用)
+    this.history = []; // 再生履歴(新しい順、最大30)
+    this.fallback = null; // { id, name, image, tracks, pointer }
+    this.oauthStates = {}; // state → { role, clientId, redirectUri, ts }
+
+    // ---- 保存しない状態 ----
+    this.hostProfile = null;
+    this.pendingPlaylistRestore = null;
+    this.playback = { active: false };
+    this.pollErr = null;
+    this.authError = null;
+    this.lastTrackUri = null;
+    this.lastProgressMs = null;
+    this.lastPlayingAt = 0;
+    this.correctionCooldownUntil = 0; // 強制補正の連発防止
+    /** limit上限に引っかかったエンドポイントは次回から最初から下げて呼ぶ(無駄なリクエストを省く) */
+    this.limitCaps = {};
+    /**
+     * pollTickの多重実行ガード。
+     * API応答がポーリング間隔より遅いと同じ判定が二重に走り、同じ曲をキューへ
+     * 二重投入してしまう(=同じ曲が続けて流れる)ため、必ず1本だけ走らせる。
+     */
+    this.pollBusy = false;
+    this.pollAgain = false;
+    /** 保存すべき変更があるか(クラウド版はこれを見て保存する) */
+    this.dirty = false;
+  }
+
+  // -------------------------------------------------------------------------
+  // 保存と復元
+  // -------------------------------------------------------------------------
+
+  persist() {
+    this.dirty = true;
+    try {
+      this.onPersist();
+    } catch (e) {
+      this.log.error('[persist] 保存に失敗:', e && e.message);
+    }
+  }
+
+  /** 保存用のスナップショット(JSONとしてそのまま保存できる形) */
+  snapshot() {
+    this.pruneOauthStates();
+    return {
+      v: 1,
+      tokens: this.tokens,
+      guests: this.guests,
+      fallback: this.fallback,
+      queue: {
+        pending: this.pending,
+        queuedTrack: this.queuedTrack,
+        lastPlayedBy: this.lastPlayedBy,
+        userLastPlayedAt: this.userLastPlayedAt,
+        history: this.history,
+      },
+      oauthStates: this.oauthStates,
+    };
+  }
+
+  /**
+   * スナップショットから復元する。
+   * PC版の旧形式 { tokens, guests, settings: { fallbackPlaylistId, fallbackPointer } } にも対応。
+   */
+  restore(snap) {
+    if (!snap) return;
+    this.tokens = snap.tokens || null;
+    this.guests = snap.guests || {};
+    if (snap.fallback && Array.isArray(snap.fallback.tracks) && snap.fallback.tracks.length) {
+      this.fallback = snap.fallback;
+    } else {
+      const s = snap.settings || {};
+      const id = (snap.fallback && snap.fallback.id) || s.fallbackPlaylistId;
+      const pointer = (snap.fallback && snap.fallback.pointer) || s.fallbackPointer || 0;
+      // 曲一覧は保存していないので、トークンが使える状態になってから読み直す
+      if (id) this.pendingPlaylistRestore = { id, pointer };
+    }
+    const q = snap.queue || {};
+    this.pending = Array.isArray(q.pending) ? q.pending : [];
+    this.queuedTrack = q.queuedTrack || null;
+    this.lastPlayedBy = q.lastPlayedBy || null;
+    this.userLastPlayedAt = q.userLastPlayedAt || {};
+    this.history = Array.isArray(q.history) ? q.history : [];
+    this.oauthStates = snap.oauthStates || {};
+  }
+
+  pruneOauthStates() {
+    const now = this.now();
+    for (const [k, v] of Object.entries(this.oauthStates)) {
+      if (!v || now - v.ts > OAUTH_STATE_TTL_MS) delete this.oauthStates[k];
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Spotify API
+  // -------------------------------------------------------------------------
+
+  basicAuth() {
+    return 'Basic ' + btoa(`${this.clientId}:${this.clientSecret}`);
+  }
+
+  async tokenRequest(params) {
+    const res = await this.fetch(this.accountsBase + '/api/token', {
+      method: 'POST',
+      headers: {
+        Authorization: this.basicAuth(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams(params).toString(),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`token request failed: ${res.status} ${text.slice(0, 200)}`);
+    return JSON.parse(text);
+  }
+
+  async refreshToken(t) {
+    const j = await this.tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refresh_token });
+    t.access_token = j.access_token;
+    if (j.refresh_token) t.refresh_token = j.refresh_token;
+    t.expires_at = this.now() + j.expires_in * 1000;
+  }
+
+  /** 指定トークンでSpotify Web APIを呼ぶ。期限切れなら自動更新する */
+  async apiWith(t, pathname, opts = {}, retried = false) {
+    if (!t) throw new Error('not authorized');
+    if (this.now() > (t.expires_at || 0) - 30000) {
+      await this.refreshToken(t);
+      this.persist();
+    }
+    const key = pathname.split('?')[0].replace(/\/[A-Za-z0-9]{16,}(?=\/|$)/g, '/:id');
+    let p = pathname;
+    if (this.limitCaps[key]) p = p.replace(/([?&]limit=)\d+/, `$1${this.limitCaps[key]}`);
+
+    const res = await this.fetch(this.apiBase + p, {
+      ...opts,
+      headers: { Authorization: `Bearer ${t.access_token}`, ...(opts.headers || {}) },
+    });
+    if (res.status === 401 && !retried) {
+      await this.refreshToken(t);
+      this.persist();
+      return this.apiWith(t, pathname, opts, true);
+    }
+    if (res.status === 204) return null;
+    const text = await res.text();
+    if (!res.ok) {
+      // 2026年2月の仕様変更でlimitの上限が引き下げられた。上限に触れたら下げて再試行する
+      const limitMatch = p.match(/[?&]limit=(\d+)/);
+      if (res.status === 400 && /Invalid limit/i.test(text) && limitMatch && Number(limitMatch[1]) > 10) {
+        this.limitCaps[key] = 10;
+        this.log.warn(`[spotify] limitが上限超過のため10に下げて再試行: ${key}`);
+        return this.apiWith(t, pathname, opts, retried);
+      }
+      const err = new Error(`Spotify API ${res.status} (${key}): ${text.slice(0, 300)}`);
+      err.status = res.status;
+      this.log.error(`[spotify] ${res.status} ${key} ${text.slice(0, 300)}`);
+      throw err;
+    }
+    return text ? JSON.parse(text) : null;
+  }
+
+  api(pathname, opts) {
+    return this.apiWith(this.tokens, pathname, opts);
+  }
+
+  /**
+   * プレイリストの曲一覧を1ページ取得する。
+   * 2026年2月の仕様変更で /playlists/{id}/tracks は開発モードのアプリから使えなくなり
+   * 403を返すため、まず後継の /playlists/{id}/items を使い、駄目なら旧APIへフォールバックする。
+   */
+  async fetchPlaylistPage(token, id, offset, limit = 50) {
+    const qs = `limit=${limit}&offset=${offset}`;
+    const attempts = [`/playlists/${id}/items?${qs}`, `/playlists/${id}/tracks?${qs}`, `/playlists/${id}?${qs}`];
+    let lastErr = null;
+    for (const pathname of attempts) {
+      try {
+        const page = await this.apiWith(token, pathname);
+        if (extractTracks(page).length > 0 || (page && Array.isArray(page.items) && page.items.length === 0)) {
+          return page;
+        }
+        this.log.warn(
+          `[playlist] ${pathname.split('?')[0]} は曲を取得できず。応答のキー: ` +
+            JSON.stringify(Object.keys(page || {})).slice(0, 200)
+        );
+        lastErr = new Error('応答から曲を取り出せませんでした');
+      } catch (e) {
+        lastErr = e;
+        if (e.status !== 403 && e.status !== 404) throw e;
+      }
+    }
+    throw lastErr || new Error('プレイリストの曲を取得できませんでした');
+  }
+
+  async loadPlaylist(id, knownMeta = null) {
+    // メタ情報の取得は失敗しても致命的でない(名前が出ないだけ)ので、曲一覧の取得を優先する
+    let meta = knownMeta;
+    if (!meta) {
+      try {
+        const m = await this.api(`/playlists/${id}?fields=name,images`);
+        meta = { name: m.name, image: m.images && m.images.length ? m.images[m.images.length - 1].url : null };
+      } catch (e) {
+        this.log.error('[playlist] メタ情報の取得に失敗(曲一覧の取得は続行):', e.message);
+        meta = { name: 'プレイリスト', image: null };
+      }
+    }
+    const tracks = [];
+    let offset = 0;
+    while (tracks.length < this.maxPlaylistTracks) {
+      const page = await this.fetchPlaylistPage(this.tokens, id, offset);
+      const got = extractTracks(page);
+      tracks.push(...got);
+      const items = (page && page.items) || [];
+      if (!page || !page.next || got.length === 0) break;
+      offset += items.length || got.length;
+    }
+    if (!tracks.length) throw new Error('このプレイリストから曲を取得できませんでした');
+    this.fallback = {
+      id,
+      name: meta.name,
+      image: meta.image,
+      tracks: tracks.slice(0, this.maxPlaylistTracks),
+      pointer: 0,
+    };
+    this.persist();
+  }
+
+  /** 起動直後などに、ホストのプロフィールとプレイリストを用意する */
+  async warmUp() {
+    if (!this.tokens) return;
+    if (!this.hostProfile) {
+      try {
+        this.hostProfile = await this.api('/me');
+        this.authError = null;
+      } catch (e) {
+        // 一時的な通信エラーではログイン情報を消さない。リフレッシュトークン自体が無効な場合だけ消す
+        if (/invalid_grant/.test(String(e.message))) {
+          // リフレッシュトークンが無効になった(ログインのやり直しが必要)
+          this.authError = '保存済みのログイン情報が無効になりました。ホスト設定から再ログインしてください';
+          this.tokens = null;
+          this.persist();
+        }
+        return;
+      }
+    }
+    if (this.pendingPlaylistRestore) {
+      const p = this.pendingPlaylistRestore;
+      this.pendingPlaylistRestore = null;
+      try {
+        await this.loadPlaylist(p.id);
+        this.fallback.pointer = p.pointer % this.fallback.tracks.length;
+        this.persist();
+      } catch (e) {
+        this.log.error('[playlist] 保存済みプレイリストの読み込みに失敗:', e.message);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 交通整理
+  // -------------------------------------------------------------------------
+
+  pickNext() {
+    const req = pickFrom(this.pending, this.lastPlayedBy, this.userLastPlayedAt);
+    if (req) return { ...req, source: 'request' };
+    const fb = this.fallback;
+    if (fb && fb.tracks.length) {
+      const t = fb.tracks[fb.pointer % fb.tracks.length];
+      fb.pointer = (fb.pointer + 1) % fb.tracks.length;
+      this.persist();
+      return {
+        id: 'pl-' + crypto.randomUUID(),
+        ...t,
+        addedBy: null,
+        clientId: null,
+        addedAt: this.now(),
+        source: 'playlist',
+      };
+    }
+    return null;
+  }
+
+  computePreview(count = 20) {
+    const list = this.pending.map((t) => ({ ...t }));
+    const lastMap = { ...this.userLastPlayedAt };
+    const qt = this.queuedTrack;
+    let lastBy = qt ? qt.addedBy : this.lastPlayedBy;
+    if (qt && qt.addedBy) lastMap[qt.addedBy] = this.now();
+    const out = [];
+    let clock = this.now();
+    const fb = this.fallback;
+    let plPointer = fb ? fb.pointer : 0;
+    let plShown = 0;
+    while (out.length < count) {
+      const req = pickFrom(list, lastBy, lastMap);
+      if (req) {
+        out.push({ ...req, source: 'request' });
+        list.splice(list.indexOf(req), 1);
+        lastMap[req.addedBy] = ++clock;
+        lastBy = req.addedBy;
+      } else if (fb && fb.tracks.length && plShown < FALLBACK_PREVIEW_COUNT) {
+        // リクエストが尽きた後に流れるプレイリストの曲を、先の分までまとめて見せる
+        const t = fb.tracks[plPointer % fb.tracks.length];
+        plPointer++;
+        plShown++;
+        out.push({ id: 'preview-pl-' + plPointer, ...t, addedBy: null, source: 'playlist' });
+        lastBy = null;
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // 再生監視ループ
+  // -------------------------------------------------------------------------
+
+  /** Spotify側の実際のキュー内容を取得(取れなければ null) */
+  async getSpotifyQueue() {
+    try {
+      const q = await this.api('/me/player/queue');
+      return (q && q.queue ? q.queue : []).filter((t) => t && t.uri);
+    } catch (e) {
+      this.log.error('[spotify] キュー取得に失敗:', e.message);
+      return null;
+    }
+  }
+
+  async enqueueToSpotify(next) {
+    // すでに同じ曲がSpotifyのキューに入っていれば投入しない(二重投入=同じ曲の連続再生を防ぐ)
+    const q = await this.getSpotifyQueue();
+    if (q && q.some((t) => t.uri === next.uri)) {
+      this.log.log('[queue] 既にキューに存在するため投入をスキップ:', next.name);
+    } else {
+      await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
+    }
+    this.queuedTrack = next;
+    this.persist();
+  }
+
+  /**
+   * 意図した曲を確実に再生する。
+   * Spotifyのキュー先頭に居るなら「次へ」で消費し(キューに残骸を残さない)、
+   * 居ない場合はURI指定で直接再生する。
+   */
+  async forcePlay(track) {
+    const q = await this.getSpotifyQueue();
+    if (q && q.length && q[0].uri === track.uri) {
+      await this.api('/me/player/next', { method: 'POST' });
+    } else {
+      await this.api('/me/player/play', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uris: [track.uri] }),
+      });
+    }
+  }
+
+  markQueuedAsPlayed() {
+    const qt = this.queuedTrack;
+    if (!qt) return;
+    if (qt.source === 'request') {
+      this.lastPlayedBy = qt.addedBy;
+      this.userLastPlayedAt[qt.addedBy] = this.now();
+      this.pending = this.pending.filter((t) => t.id !== qt.id);
+    } else {
+      this.lastPlayedBy = null;
+    }
+    this.history.unshift({ ...qt, playedAt: this.now() });
+    this.history = this.history.slice(0, 30);
+    this.queuedTrack = null;
+    this.persist();
+  }
+
+  async pollTickInner() {
+    if (!this.tokens) return;
+    await this.warmUp();
+    if (!this.tokens) return this.onChange();
+    try {
+      const st = await this.api('/me/player?additional_types=track');
+      this.pollErr = null;
+      if (!st || !st.item) {
+        this.playback = { active: false };
+        this.onChange();
+        return;
+      }
+      const cur = st.item;
+      if (st.is_playing) this.lastPlayingAt = this.now();
+
+      // リピート再生が有効だとキューより優先され、同じ曲が延々と流れて交通整理が破綻する
+      if (st.repeat_state && st.repeat_state !== 'off') {
+        try {
+          await this.api('/me/player/repeat?state=off', { method: 'PUT' });
+          this.log.log('[player] リピート再生をオフにしました');
+        } catch {
+          /* 端末によっては失敗しても致命的ではない */
+        }
+      }
+
+      const trackChanged = this.lastTrackUri !== null && this.lastTrackUri !== cur.uri;
+      // 同じ曲が頭から再生し直されたことの検知:
+      // 前回は終盤(残り30秒以内)だったのに今回は冒頭15秒以内に戻っている
+      const replayed =
+        !trackChanged &&
+        this.lastProgressMs !== null &&
+        cur.duration_ms - this.lastProgressMs < 30000 &&
+        st.progress_ms < 15000;
+      const boundary = trackChanged || replayed;
+
+      // 投入した曲が始まったか。曲が変わった瞬間を取り逃しても、
+      // 「投入した曲が冒頭を再生中」なら開始済みとみなす(同じ曲を続けて選んだ場合の取りこぼし対策)
+      const qt = this.queuedTrack;
+      const queuedStarted = qt && cur.uri === qt.uri && (boundary || st.progress_ms < 10000);
+
+      if (queuedStarted) {
+        this.markQueuedAsPlayed();
+      } else if (boundary && this.now() > this.correctionCooldownUntil) {
+        // 想定外の曲、または同じ曲の再再生。流すべき曲が分かっている場合だけ補正する
+        let target = this.queuedTrack;
+        if (!target && (this.pending.length || replayed)) target = this.pickNext();
+        if (target) {
+          this.log.log('[player] 想定外の再生を検知 → 補正:', target.name);
+          this.correctionCooldownUntil = this.now() + 10000;
+          this.queuedTrack = target;
+          await this.forcePlay(target);
+          this.markQueuedAsPlayed();
+          this.lastTrackUri = target.uri;
+          this.lastProgressMs = 0;
+          this.schedulePoll(1500);
+          this.onChange();
+          return;
+        }
+        // 流すべき曲が無い場合はホストの手動選曲を尊重し、この曲の終わりから自動運転に戻る
+      }
+      this.lastTrackUri = cur.uri;
+      this.lastProgressMs = st.progress_ms;
+
+      // 常に次の1曲をSpotifyのキューに載せておく。
+      // 曲の終わり際に投入する方式だと、それより前にスキップを押したとき
+      // 次の曲が用意されておらず交通整理から外れてしまうため。
+      if (st.is_playing && !this.queuedTrack) {
+        const next = this.pickNext();
+        if (next) await this.enqueueToSpotify(next);
+      }
+
+      this.playback = {
+        active: true,
+        isPlaying: st.is_playing,
+        progressMs: st.progress_ms,
+        device: st.device ? st.device.name : null,
+        fetchedAt: this.now(),
+        track: trackInfo(cur),
+        addedBy: (this.history[0] && this.history[0].uri === cur.uri && this.history[0].addedBy) || null,
+      };
+      this.onChange();
+    } catch (e) {
+      this.pollErr = String(e.message || e);
+      this.onChange();
+    }
+  }
+
+  /**
+   * pollTickInner を必ず1本だけ実行する。実行中に来た要求は1回にまとめて後追いする。
+   * (多重実行すると同じ曲を二重にキュー投入してしまう)
+   */
+  async pollTick() {
+    if (this.pollBusy) {
+      this.pollAgain = true;
+      return;
+    }
+    this.pollBusy = true;
+    try {
+      await this.pollTickInner();
+      while (this.pollAgain) {
+        this.pollAgain = false;
+        await this.pollTickInner();
+      }
+    } finally {
+      this.pollBusy = false;
+    }
+  }
+
+  get isPlaying() {
+    return !!(this.playback && this.playback.active && this.playback.isPlaying);
+  }
+
+  // -------------------------------------------------------------------------
+  // 画面に配る状態
+  // -------------------------------------------------------------------------
+
+  stateJson() {
+    const qt = this.queuedTrack;
+    const fb = this.fallback;
+    return {
+      authorized: !!this.tokens,
+      host: this.hostProfile ? this.hostProfile.display_name : null,
+      authError: this.authError,
+      pollError: this.pollErr,
+      playback: this.playback,
+      queuedTrack: qt,
+      lastPlayedBy: this.lastPlayedBy,
+      pending: this.pending.map((t) => ({ ...t, queued: !!(qt && qt.id === t.id) })),
+      preview: this.computePreview(10),
+      history: this.history.slice(0, 10),
+      fallback: fb
+        ? { id: fb.id, name: fb.name, image: fb.image, count: fb.tracks.length, pointer: fb.pointer }
+        : null,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTPリクエストの処理(実行環境に依存しない形で受け取り、返す)
+  //
+  // req: { method, path, query, body, origin, code }
+  // 戻り値: { status, json } | { status, html } | { status, redirect }
+  // -------------------------------------------------------------------------
+
+  /** 合言葉の確認。未設定なら誰でも使える(PC版で同じWi-Fi内だけで使う場合など) */
+  checkAccess(code) {
+    if (!this.accessCode) return true;
+    return safeEqual(code, this.accessCode);
+  }
+
+  redirectUriFor(origin) {
+    return this.fixedRedirectUri || `${origin}/callback`;
+  }
+
+  async handle(req) {
+    const { method, path } = req;
+    const query = req.query || {};
+    const body = req.body || {};
+
+    // Spotifyから戻ってくるURLは合言葉を付けられないので、OAuthのstateで本人確認する
+    if (path === '/callback') return this.handleCallback(query);
+
+    if (!this.checkAccess(req.code)) {
+      if (path === '/login') return htmlPage(401, '合言葉が違います。トップページで合言葉を入れ直してください。');
+      return json({ error: '合言葉が違います', needCode: true }, 401);
+    }
+
+    try {
+      if (path === '/login' && method === 'GET') return this.handleLogin(query, req.origin);
+      if (path === '/api/state' && method === 'GET') return json(this.stateJson());
+      if (path === '/api/search' && method === 'GET') return await this.search(query);
+      if (path === '/api/me' && method === 'GET') return this.guestStatus(query);
+      if (path === '/api/me/disconnect' && method === 'POST') return this.guestDisconnect(body);
+      if (path === '/api/my/liked' && method === 'GET') return await this.guestLiked(query);
+      if (path === '/api/my/playlists' && method === 'GET') return await this.guestPlaylists(query);
+      if (path === '/api/my/playlist-tracks' && method === 'GET') return await this.guestPlaylistTracks(query);
+      if (path === '/api/queue' && method === 'POST') return this.addRequest(body);
+      let m = path.match(/^\/api\/queue\/([^/]+)$/);
+      if (m && method === 'DELETE') return this.removeRequest(decodeURIComponent(m[1]), body.clientId || query.clientId);
+      m = path.match(/^\/api\/queue\/([^/]+)\/move$/);
+      if (m && method === 'POST') return this.moveRequest(decodeURIComponent(m[1]), body);
+      if (path === '/api/host/playlists' && method === 'GET') return await this.hostPlaylists(query);
+      if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
+      if (path === '/api/skip' && method === 'POST') return await this.skip();
+      if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
+      return json({ error: 'not found' }, 404);
+    } catch (e) {
+      return json({ error: String((e && e.message) || e) }, 500);
+    }
+  }
+
+  // ---- OAuth ----
+
+  handleLogin(query, origin) {
+    if (!this.clientId || !this.clientSecret) {
+      return htmlPage(500, 'SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET が設定されていません。');
+    }
+    const role = query.role === 'guest' ? 'guest' : 'host';
+    if (role === 'guest' && !query.clientId) return htmlPage(400, 'clientId がありません');
+    const state = crypto.randomUUID().replace(/-/g, '');
+    const redirectUri = this.redirectUriFor(origin);
+    this.pruneOauthStates();
+    this.oauthStates[state] = { role, clientId: query.clientId || null, redirectUri, ts: this.now() };
+    this.persist();
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: this.clientId,
+      scope: role === 'guest' ? GUEST_SCOPES : HOST_SCOPES,
+      redirect_uri: redirectUri,
+      state,
+      show_dialog: role === 'guest' ? 'true' : 'false',
+    });
+    return { status: 302, redirect: `${this.accountsBase}/authorize?${params}` };
+  }
+
+  async handleCallback(query) {
+    const st = this.oauthStates[query.state];
+    try {
+      if (query.error) throw new Error('Spotify側で連携がキャンセルされました: ' + query.error);
+      if (!query.code || !st) throw new Error('ログイン手続きの有効期限が切れました。もう一度お試しください');
+      delete this.oauthStates[query.state];
+      const j = await this.tokenRequest({
+        grant_type: 'authorization_code',
+        code: query.code,
+        redirect_uri: st.redirectUri,
+      });
+      const t = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: this.now() + j.expires_in * 1000 };
+      if (st.role === 'guest') {
+        const me = await this.apiWith(t, '/me');
+        this.guests[st.clientId] = { ...t, name: me.display_name || 'guest', id: me.id };
+        this.persist();
+        return { status: 302, redirect: '/#connected' };
+      }
+      this.tokens = t;
+      this.authError = null;
+      this.hostProfile = null;
+      this.persist();
+      await this.warmUp();
+      this.onChange();
+      this.schedulePoll(500);
+      return { status: 302, redirect: '/' };
+    } catch (e) {
+      this.authError = String(e.message || e);
+      this.persist();
+      return htmlPage(500, 'ログインに失敗しました: ' + escapeHtml(this.authError));
+    }
+  }
+
+  // ---- 検索(ホストのトークンを使用。ゲストのログインは不要) ----
+
+  async search(query) {
+    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    const q = String(query.q || '').trim();
+    if (!q) return json({ tracks: [] });
+    const r = await this.api(`/search?type=track&limit=${SEARCH_LIMIT}&q=` + encodeURIComponent(q));
+    return json({ tracks: ((r && r.tracks && r.tracks.items) || []).map(trackInfo) });
+  }
+
+  // ---- ゲストの自分ライブラリ(要ゲストのSpotify連携) ----
+
+  guestOf(query) {
+    return this.guests[String(query.clientId || '')] || null;
+  }
+
+  /** 保存済みのゲスト情報にSpotifyのユーザーIDが無ければ補う(旧バージョンからの移行用) */
+  async ensureGuestId(g) {
+    if (g.id) return;
+    const me = await this.apiWith(g, '/me');
+    g.id = me.id;
+    if (!g.name) g.name = me.display_name;
+    this.persist();
+  }
+
+  guestStatus(query) {
+    const g = this.guestOf(query);
+    return json({ connected: !!g, name: g ? g.name : null });
+  }
+
+  guestDisconnect(body) {
+    delete this.guests[String(body.clientId || '')];
+    this.persist();
+    return json({ ok: true });
+  }
+
+  async guestLiked(query) {
+    const g = this.guestOf(query);
+    if (!g) return json({ error: 'Spotify未連携です' }, 409);
+    const offset = Number(query.offset || 0);
+    const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`);
+    const items = (r && r.items) || [];
+    return json({
+      tracks: extractTracks(r),
+      total: r && r.total,
+      // limitが自動で下げられてもページ送りがずれないよう、実際の取得件数で進める
+      nextOffset: r && r.next ? offset + items.length : null,
+    });
+  }
+
+  async guestPlaylists(query) {
+    const g = this.guestOf(query);
+    if (!g) return json({ error: 'Spotify未連携です' }, 409);
+    const offset = Number(query.offset || 0);
+    await this.ensureGuestId(g);
+    const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`);
+    return json({
+      playlists: ownPlaylistsOnly(r.items, g.id).map((p) => ({
+        id: p.id,
+        name: p.name,
+        image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
+        count: playlistTrackCount(p),
+      })),
+      nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+    });
+  }
+
+  async guestPlaylistTracks(query) {
+    const g = this.guestOf(query);
+    if (!g) return json({ error: 'Spotify未連携です' }, 409);
+    const id = String(query.id || '');
+    const offset = Number(query.offset || 0);
+    const page = await this.fetchPlaylistPage(g, id, offset);
+    return json({
+      tracks: extractTracks(page),
+      nextOffset: page && page.next ? offset + ((page.items || []).length || 50) : null,
+    });
+  }
+
+  // ---- リクエストキュー操作 ----
+
+  addRequest(body) {
+    const { uri, name, artists, image, durationMs, user, clientId, trackId } = body;
+    if (!uri || !user || !clientId) return json({ error: 'uri / user / clientId は必須です' }, 400);
+    if (!/^spotify:track:[A-Za-z0-9]+$/.test(String(uri))) return json({ error: '曲のURIが不正です' }, 400);
+    const item = {
+      id: crypto.randomUUID(),
+      uri: String(uri),
+      trackId: trackId || null,
+      name: String(name || uri).slice(0, 200),
+      artists: String(artists || '').slice(0, 200),
+      image: image || null,
+      durationMs: durationMs || null,
+      addedBy: String(user).slice(0, 40),
+      clientId: String(clientId),
+      addedAt: this.now(),
+    };
+    this.pending.push(item);
+    this.persist();
+    this.onChange();
+    // 何もキューに載っていない状態なら、すぐに投入されるようポーリングを前倒しする
+    if (!this.queuedTrack) this.schedulePoll(300);
+    return json({ ok: true, id: item.id });
+  }
+
+  removeRequest(id, clientId) {
+    const item = this.pending.find((t) => t.id === id);
+    if (!item) return json({ error: 'not found' }, 404);
+    if (this.queuedTrack && this.queuedTrack.id === item.id) {
+      return json({ error: 'この曲はすでにSpotifyのキューに送られたため取り消せません' }, 409);
+    }
+    if (item.clientId !== clientId) return json({ error: '自分が追加した曲だけ削除できます' }, 403);
+    this.pending = this.pending.filter((t) => t.id !== item.id);
+    this.persist();
+    this.onChange();
+    return json({ ok: true });
+  }
+
+  /** 自分のリクエスト内での順序入れ替え(他人の曲との相対位置には影響しない) */
+  moveRequest(id, body) {
+    const { clientId, dir } = body;
+    const item = this.pending.find((t) => t.id === id);
+    if (!item) return json({ error: 'not found' }, 404);
+    if (item.clientId !== clientId) return json({ error: '自分が追加した曲だけ並べ替えできます' }, 403);
+    const qt = this.queuedTrack;
+    if (qt && qt.id === item.id) {
+      return json({ error: 'この曲はすでにSpotifyのキューに送られたため動かせません' }, 409);
+    }
+    const mine = this.pending
+      .filter((t) => t.clientId === clientId && !(qt && qt.id === t.id))
+      .sort((a, b) => a.addedAt - b.addedAt);
+    const i = mine.findIndex((t) => t.id === item.id);
+    const j = dir === 'up' ? i - 1 : i + 1;
+    if (j < 0 || j >= mine.length) return json({ ok: true }); // 端なので変化なし
+    const other = mine[j];
+    // addedAtを入れ替えることで自分の中の順序だけが変わる
+    [item.addedAt, other.addedAt] = [other.addedAt, item.addedAt];
+    this.persist();
+    this.onChange();
+    return json({ ok: true });
+  }
+
+  // ---- ホスト操作 ----
+
+  async hostPlaylists(query) {
+    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    await this.warmUp();
+    const offset = Number(query.offset || 0);
+    const r = await this.api(`/me/playlists?limit=50&offset=${offset}`);
+    return json({
+      playlists: ownPlaylistsOnly(r.items, this.hostProfile && this.hostProfile.id).map((p) => ({
+        id: p.id,
+        name: p.name,
+        image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
+        count: playlistTrackCount(p),
+        owner: p.owner ? p.owner.display_name : null,
+      })),
+      nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+    });
+  }
+
+  async setPlaylist(body) {
+    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    const id = parsePlaylistId(body.playlist);
+    if (!id) return json({ error: 'プレイリストのURLまたはIDを指定してください' }, 400);
+    // 一覧から選んだ場合は名前と画像が既に分かっているので、メタ取得APIを呼ばずに済ませる
+    const knownMeta = body.name ? { name: String(body.name), image: body.image || null } : null;
+    await this.loadPlaylist(id, knownMeta);
+    this.onChange();
+    if (!this.queuedTrack) this.schedulePoll(300);
+    return json({ ok: true, name: this.fallback.name, count: this.fallback.tracks.length });
+  }
+
+  async skip() {
+    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    // スキップ前に、次の曲が未投入なら先に投入しておく(交通整理を維持するため)
+    if (!this.queuedTrack) {
+      const next = this.pickNext();
+      if (next) await this.enqueueToSpotify(next);
+    }
+    await this.api('/me/player/next', { method: 'POST' });
+    this.schedulePoll(800);
+    return json({ ok: true });
+  }
+
+  /** 診断用: プレイリスト関連APIの生の応答を確認する */
+  async debugPlaylist(query) {
+    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    const id = parsePlaylistId(query.id) || String(query.id || '');
+    const results = {};
+    for (const pathname of [
+      `/playlists/${id}/items?limit=5&offset=0`,
+      `/playlists/${id}/tracks?limit=5&offset=0`,
+      `/playlists/${id}`,
+      '/me/playlists?limit=5',
+    ]) {
+      try {
+        const r = await this.api(pathname);
+        results[pathname] = { ok: true, topLevelKeys: Object.keys(r || {}), tracksFound: extractTracks(r).length, sample: r };
+      } catch (e) {
+        results[pathname] = { ok: false, error: String(e.message || e) };
+      }
+    }
+    return json(results);
+  }
+}
+
+module.exports = {
+  JamRoom,
+  pickFrom,
+  trackInfo,
+  extractTracks,
+  ownPlaylistsOnly,
+  playlistTrackCount,
+  parsePlaylistId,
+  safeEqual,
+};

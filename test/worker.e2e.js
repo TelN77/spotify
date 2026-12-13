@@ -1,0 +1,390 @@
+'use strict';
+
+/**
+ * 通しテスト(クラウド版・PC版の両方)。
+ *
+ * サーバーを実際に起動し、偽のSpotifyサーバーにつないで
+ * 「ログイン → リクエスト → 順番通りに再生される → 再起動しても続く」
+ * までを動かして確認する。実際のCloudflareやSpotifyには一切つながない。
+ *
+ *   npm run test:worker   … クラウド版(Cloudflareと同じ実行環境 workerd を wrangler dev で起動)
+ *   npm run test:pc       … PC版(node server.js)
+ */
+
+const http = require('http');
+const { spawn } = require('child_process');
+const assert = require('assert');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+
+const FAKE_PORT = 9719;
+const WORKER_PORT = 8799;
+const CODE = 'test-code';
+const TRACK_MS = 6000; // テストを速く終えるため1曲6秒にする
+const BASE = `http://127.0.0.1:${WORKER_PORT}`;
+const TARGET = process.argv.includes('--pc') ? 'pc' : 'worker';
+
+// ---------------------------------------------------------------------------
+// 偽のSpotify(時間経過で曲が進むプレイヤー)
+// ---------------------------------------------------------------------------
+
+const player = {
+  current: { uri: 'spotify:track:start', startedAt: Date.now() },
+  queue: [],
+  repeat: 'off',
+  playLog: ['spotify:track:start'],
+  dupeQueueEvents: [],
+  tokenRequests: 0,
+};
+
+function advance() {
+  // 曲が終わっていたらキューの先頭へ進める(キューが空なら最後の曲で停止)
+  while (Date.now() - player.current.startedAt >= TRACK_MS) {
+    const endedAt = player.current.startedAt + TRACK_MS;
+    const next = player.queue.shift();
+    if (!next) {
+      player.current.stoppedAt = endedAt;
+      return;
+    }
+    player.current = { uri: next, startedAt: endedAt };
+    player.playLog.push(next);
+  }
+}
+
+function playTrack(uri) {
+  player.current = { uri, startedAt: Date.now() };
+  player.playLog.push(uri);
+}
+
+const trackObj = (uri) => ({
+  uri,
+  id: uri.split(':').pop(),
+  name: uri.split(':').pop(),
+  duration_ms: TRACK_MS,
+  artists: [{ name: 'Artist' }],
+  album: { images: [{ url: 'https://img.test/l' }, { url: 'https://img.test/s' }] },
+});
+
+const fake = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (status, obj) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(obj === undefined ? '' : JSON.stringify(obj));
+    };
+    const p = url.pathname;
+    advance();
+
+    if (p === '/api/token') {
+      player.tokenRequests++;
+      return send(200, { access_token: 'AT', refresh_token: 'RT', expires_in: 3600 });
+    }
+    if (p === '/v1/me') return send(200, { id: 'host', display_name: 'Host' });
+    if (p === '/v1/me/player' && req.method === 'GET') {
+      const c = player.current;
+      const playing = !c.stoppedAt;
+      return send(200, {
+        is_playing: playing,
+        progress_ms: playing ? Date.now() - c.startedAt : TRACK_MS,
+        repeat_state: player.repeat,
+        device: { name: 'FakeSpeaker' },
+        item: trackObj(c.uri),
+      });
+    }
+    if (p === '/v1/me/player/queue' && req.method === 'GET') {
+      return send(200, { currently_playing: trackObj(player.current.uri), queue: player.queue.map(trackObj) });
+    }
+    if (p === '/v1/me/player/queue' && req.method === 'POST') {
+      const uri = url.searchParams.get('uri');
+      if (player.queue.includes(uri)) player.dupeQueueEvents.push(uri);
+      player.queue.push(uri);
+      return send(204);
+    }
+    if (p === '/v1/me/player/next') {
+      const next = player.queue.shift();
+      if (next) playTrack(next);
+      return send(204);
+    }
+    if (p === '/v1/me/player/play') {
+      const j = JSON.parse(body || '{}');
+      if (j.uris && j.uris[0]) playTrack(j.uris[0]);
+      return send(204);
+    }
+    if (p === '/v1/me/player/repeat') {
+      player.repeat = url.searchParams.get('state');
+      return send(204);
+    }
+    if (p === '/v1/search') {
+      // 2026年2月以降の仕様と同じく、limitが10を超えると400を返す
+      if (Number(url.searchParams.get('limit')) > 10) return send(400, { error: { status: 400, message: 'Invalid limit' } });
+      return send(200, { tracks: { items: ['S1', 'S2'].map((n) => trackObj('spotify:track:' + n)) } });
+    }
+    if (p === '/v1/me/playlists') {
+      return send(200, {
+        items: [
+          { id: 'MYPLAYLIST000000001', name: 'Mine', owner: { id: 'host', display_name: 'Host' }, images: [] },
+          { id: 'OTHERSPLAYLIST00001', name: 'Others', owner: { id: 'someone', display_name: 'X' }, images: [] },
+        ],
+        next: null,
+      });
+    }
+    if (/^\/v1\/playlists\/[^/]+\/items$/.test(p)) {
+      return send(200, { items: ['P1', 'P2', 'P3'].map((n) => ({ track: trackObj('spotify:track:' + n) })), next: null });
+    }
+    if (/^\/v1\/playlists\/[^/]+\/tracks$/.test(p)) {
+      // 旧API(2026年2月の仕様変更後は403)
+      return send(403, { error: { status: 403, message: 'Forbidden' } });
+    }
+    return send(404, { error: { status: 404, message: 'fake: not found ' + p } });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// サーバーの起動(クラウド版は wrangler dev、PC版は node server.js)
+// ---------------------------------------------------------------------------
+
+function startServer(target, persistDir) {
+  return target === 'pc' ? startPc(persistDir) : startWorker(persistDir);
+}
+
+function startPc(persistDir) {
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env,
+      PORT: String(WORKER_PORT),
+      JAM_DATA_DIR: persistDir,
+      SPOTIFY_CLIENT_ID: 'test-client',
+      SPOTIFY_CLIENT_SECRET: 'test-secret',
+      SPOTIFY_REDIRECT_URI: `${BASE}/callback`,
+      ACCESS_CODE: CODE,
+      POLL_INTERVAL_MS: '800',
+      SPOTIFY_ACCOUNTS_BASE: `http://127.0.0.1:${FAKE_PORT}`,
+      SPOTIFY_API_BASE: `http://127.0.0.1:${FAKE_PORT}/v1`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  let log = '';
+  child.stdout.on('data', (d) => (log += d));
+  child.stderr.on('data', (d) => (log += d));
+  child.getLog = () => log;
+  return child;
+}
+
+function startWorker(persistDir) {
+  const args = [
+    'wrangler', 'dev',
+    '--port', String(WORKER_PORT),
+    '--ip', '127.0.0.1',
+    '--persist-to', persistDir,
+    '--var', 'SPOTIFY_CLIENT_ID:test-client',
+    '--var', 'SPOTIFY_CLIENT_SECRET:test-secret',
+    '--var', `ACCESS_CODE:${CODE}`,
+    '--var', 'POLL_INTERVAL_MS:800',
+    '--var', `SPOTIFY_ACCOUNTS_BASE:http://127.0.0.1:${FAKE_PORT}`,
+    '--var', `SPOTIFY_API_BASE:http://127.0.0.1:${FAKE_PORT}/v1`,
+    '--show-interactive-dev-session=false',
+  ];
+  // npx を挟むと停止シグナルが wrangler に届かないので、直接 node で起動する
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'node_modules', 'wrangler', 'bin', 'wrangler.js'), ...args.slice(1)], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, WRANGLER_SEND_METRICS: 'false', NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true, // プロセスグループごと止められるようにする
+  });
+  let log = '';
+  child.stdout.on('data', (d) => (log += d));
+  child.stderr.on('data', (d) => (log += d));
+  child.getLog = () => log;
+  return child;
+}
+
+async function waitForWorker(child) {
+  for (let i = 0; i < 120; i++) {
+    try {
+      const r = await fetch(BASE + '/');
+      if (r.ok) return;
+    } catch { /* まだ起動中 */ }
+    await sleep(500);
+  }
+  throw new Error('サーバーが起動しませんでした:\n' + child.getLog().slice(-3000));
+}
+
+async function stopWorker(child) {
+  const killGroup = (sig) => {
+    try { process.kill(-child.pid, sig); } catch { /* 既に終了 */ }
+  };
+  if (child.exitCode === null) {
+    killGroup('SIGINT');
+    await new Promise((r) => {
+      const t = setTimeout(() => { killGroup('SIGKILL'); r(); }, 5000);
+      child.once('exit', () => { clearTimeout(t); r(); });
+    });
+  }
+  killGroup('SIGKILL'); // workerd などの子プロセスも確実に止める
+  // ポートが本当に空いたことを確かめる(古いサーバーに繋がって「再起動できた」と誤判定しないため)
+  for (let i = 0; i < 40; i++) {
+    try { await fetch(BASE + '/'); } catch { return; }
+    await sleep(250);
+  }
+  throw new Error('サーバーが停止しませんでした');
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const api = (p, opts = {}) =>
+  fetch(BASE + p, { ...opts, redirect: 'manual', headers: { 'x-access-code': CODE, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+
+// ---------------------------------------------------------------------------
+
+let failures = 0;
+async function step(name, fn) {
+  try {
+    await fn();
+    console.log('  ✅ ' + name);
+  } catch (e) {
+    failures++;
+    console.log('  ❌ ' + name + '\n     ' + (e.message || e));
+  }
+}
+
+async function main() {
+  console.log(TARGET === 'pc' ? 'PC版(node server.js)の通しテスト' : 'クラウド版(Cloudflare Workers)の通しテスト');
+  await new Promise((r) => fake.listen(FAKE_PORT, '127.0.0.1', r));
+  try {
+    await fetch(BASE + '/');
+    console.log(`  ❌ ポート ${BASE} が既に使われています(前回のサーバーが残っている可能性)`);
+    process.exit(1);
+  } catch { /* 空いている */ }
+  const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jam-e2e-'));
+  let worker = startServer(TARGET, persistDir);
+
+  try {
+    await waitForWorker(worker);
+
+    await step('画面(index.html)が配信される', async () => {
+      const html = await (await fetch(BASE + '/')).text();
+      assert.ok(html.includes('Jam Queue Manager'));
+      assert.ok(html.includes('code-modal'), '合言葉の入力欄が無い');
+    });
+
+    await step('合言葉が無いとAPIは401', async () => {
+      const r = await fetch(BASE + '/api/state');
+      assert.strictEqual(r.status, 401);
+      assert.strictEqual((await r.json()).needCode, true);
+    });
+
+    await step('ホストのログイン(OAuth)が完了する', async () => {
+      const login = await fetch(BASE + `/login?code=${CODE}`, { redirect: 'manual' });
+      assert.strictEqual(login.status, 302);
+      const loc = new URL(login.headers.get('location'));
+      assert.strictEqual(loc.pathname, '/authorize');
+      assert.strictEqual(loc.searchParams.get('redirect_uri'), `${BASE}/callback`);
+      const state = loc.searchParams.get('state');
+      const cb = await fetch(BASE + `/callback?code=AUTHCODE&state=${state}`, { redirect: 'manual' });
+      assert.strictEqual(cb.status, 302, 'callbackが失敗: ' + (await cb.text()).slice(0, 300));
+      const s = await (await api('/api/state')).json();
+      assert.strictEqual(s.authorized, true);
+      assert.strictEqual(s.host, 'Host');
+    });
+
+    await step('検索できる(limit上限の仕様変更に対応している)', async () => {
+      const r = await api('/api/search?q=test');
+      const j = await r.json();
+      assert.strictEqual(r.status, 200, JSON.stringify(j));
+      assert.deepStrictEqual(j.tracks.map((t) => t.name), ['S1', 'S2']);
+    });
+
+    await step('ホストのプレイリスト一覧は自分のものだけ', async () => {
+      const j = await (await api('/api/host/playlists')).json();
+      assert.deepStrictEqual(j.playlists.map((p) => p.name), ['Mine']);
+    });
+
+    await step('フォールバックのプレイリストを設定できる(/items を使う)', async () => {
+      const r = await api('/api/playlist', { method: 'POST', body: JSON.stringify({ playlist: 'MYPLAYLIST000000001', name: 'Mine' }) });
+      const j = await r.json();
+      assert.strictEqual(r.status, 200, JSON.stringify(j));
+      assert.strictEqual(j.count, 3);
+    });
+
+    await step('リクエストを追加できる', async () => {
+      const add = (n, user, clientId) =>
+        api('/api/queue', { method: 'POST', body: JSON.stringify({ uri: 'spotify:track:' + n, name: n, user, clientId }) });
+      for (const [n, u, c] of [['A1', 'taro', 'c1'], ['A2', 'taro', 'c1'], ['B1', 'hana', 'c2']]) {
+        const r = await add(n, u, c);
+        assert.strictEqual(r.status, 200);
+      }
+      const s = await (await api('/api/state')).json();
+      assert.strictEqual(s.pending.length, 3);
+    });
+
+    await step('ライブ配信(SSE)で状態が届く', async () => {
+      const ctrl = new AbortController();
+      const r = await fetch(BASE + `/api/events?code=${CODE}`, { signal: ctrl.signal });
+      assert.strictEqual(r.status, 200);
+      assert.ok(r.headers.get('content-type').includes('text/event-stream'));
+      const reader = r.body.getReader();
+      const { value } = await reader.read();
+      const text = new TextDecoder().decode(value);
+      ctrl.abort();
+      assert.ok(text.startsWith('data: '), text.slice(0, 100));
+      assert.ok(JSON.parse(text.slice(6)).authorized);
+    });
+
+    console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約30秒)');
+    await sleep(TRACK_MS * 5);
+
+    await step('画面を閉じていても、交通整理された順に再生が進む', async () => {
+      const played = player.playLog.filter((u) => u !== 'spotify:track:start').map((u) => u.split(':').pop());
+      // taro → hana → taro の順(同じ人が連続しない)、その後プレイリストへ
+      assert.deepStrictEqual(played.slice(0, 3), ['A1', 'B1', 'A2'], '再生順: ' + played.join(', '));
+      assert.ok(played.slice(3).every((n) => /^P\d$/.test(n)), 'リクエスト後にプレイリストが流れていない: ' + played.join(', '));
+    });
+
+    await step('同じ曲を二重にキューへ入れていない', async () => {
+      assert.deepStrictEqual(player.dupeQueueEvents, []);
+    });
+
+    await step('Spotifyのキューには常に次の1曲だけが載っている', async () => {
+      assert.ok(player.queue.length <= 1, 'キューの曲数: ' + player.queue.length);
+    });
+
+    // 再起動しても状態(ログイン・履歴)が残ることを確認する
+    await stopWorker(worker);
+    worker = startServer(TARGET, persistDir);
+    await waitForWorker(worker);
+
+    await step('再起動してもログイン状態とプレイリスト設定が残っている', async () => {
+      const s = await (await api('/api/state')).json();
+      assert.strictEqual(s.authorized, true, '再ログインが必要になっている');
+      assert.strictEqual(s.fallback && s.fallback.count, 3, 'プレイリスト設定が消えている');
+      // クラウド版は再生履歴(公平さの判定材料)も保存する
+      if (TARGET === 'worker') assert.ok(s.history.length >= 3, '履歴が消えている: ' + s.history.length);
+    });
+
+    await step('再起動後もポーリングが自動で再開する', async () => {
+      const before = player.playLog.length;
+      await sleep(TRACK_MS * 2 + 1000);
+      assert.ok(player.playLog.length > before, '再起動後に再生が進んでいない');
+      assert.deepStrictEqual(player.dupeQueueEvents, []);
+    });
+  } catch (e) {
+    failures++;
+    console.log('  ❌ 予期しないエラー: ' + (e.stack || e));
+  } finally {
+    if (failures) console.log('\n--- サーバーのログ(末尾) ---\n' + worker.getLog().slice(-4000));
+    await stopWorker(worker);
+    fake.close();
+    fs.rmSync(persistDir, { recursive: true, force: true });
+  }
+
+  console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+if (require.main === module) main();
+
+module.exports = { fake, player, FAKE_PORT, BASE, CODE, startServer, waitForWorker, stopWorker };
