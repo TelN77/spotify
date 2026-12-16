@@ -4,18 +4,43 @@
 // 自分の識別情報(端末ローカル)
 // ---------------------------------------------------------------------------
 
-const clientId = localStorage.getItem('jam.clientId') || crypto.randomUUID();
+/**
+ * この端末の秘密のID(自分の曲の並べ替え・取り消しや、Spotify連携の識別に使う。他人には見せない)。
+ * crypto.randomUUID は https でしか使えない(PC版をWi-Fiの http://192.168... で開くと無い)ので自前で作る。
+ */
+function newClientId() {
+  const bytes = new Uint8Array(16);
+  if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+const clientId = localStorage.getItem('jam.clientId') || newClientId();
 localStorage.setItem('jam.clientId', clientId);
+
+/** 画面に配られる「誰の曲か」の印。秘密のIDから計算する(サーバー側 core/room.js の ownerKey と同じ計算) */
+function ownerKey(id) {
+  const fnv = (str, h) => {
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  };
+  return fnv(id, 0x811c9dc5) + fnv('jam:' + id, 0x811c9dc5);
+}
+const myOwner = ownerKey(clientId);
 
 let myName = localStorage.getItem('jam.name') || '';
 let guest = { connected: false, name: null };
 
 const $ = (id) => document.getElementById(id);
 
+/** HTMLに埋め込む文字列のエスケープ(属性値に入れても安全なように引用符も変換する) */
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = s == null ? '' : String(s);
-  return d.innerHTML;
+  return String(s == null ? '' : s).replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
+  );
 }
 
 // 曲数はSpotifyの応答に含まれないことがあるので、その場合は件数を出さない
@@ -69,7 +94,7 @@ async function jsonFetch(url, opts = {}) {
     await showCodeModal(!!accessCode);
     return jsonFetch(url, opts);
   }
-  if (!res.ok) throw new Error(json.error || 'エラーが発生しました');
+  if (!res.ok) throw Object.assign(new Error(json.error || 'エラーが発生しました'), { data: json, status: res.status });
   return json;
 }
 
@@ -120,13 +145,16 @@ async function loadGuestStatus() {
       renderMe();
     }
     renderConnectAreas();
+    refreshSaved();
   } catch { /* サーバー未起動など */ }
 }
+
+const guestLoginUrl = () => withCode('/login?role=guest&clientId=' + clientId);
 
 function connectHtml() {
   return `
     <p class="muted">自分のSpotifyアカウントと連携すると、お気に入りや自分のプレイリストから曲を選べます。</p>
-    <a class="btn btn-primary" href="${esc(withCode('/login?role=guest&clientId=' + clientId))}">Spotifyと連携する</a>`;
+    <a class="btn btn-primary" href="${esc(guestLoginUrl())}">Spotifyと連携する</a>`;
 }
 
 function renderConnectAreas() {
@@ -236,11 +264,78 @@ connect();
 // 描画
 // ---------------------------------------------------------------------------
 
+// ---- 曲ごとの操作(お気に入りに追加 / Spotifyで開く) ----
+
+const trackIdOf = (uri) => (/^spotify:track:([A-Za-z0-9]+)$/.exec(uri || '') || [])[1] || null;
+/** 自分のお気に入りに入っているか { uri: true/false }(確認済みの曲だけ) */
+const savedMap = new Map();
+const savedLoading = new Set();
+
+function trackActions(uri) {
+  const id = trackIdOf(uri);
+  if (!id) return '';
+  const saved = savedMap.get(uri) === true;
+  return `<button class="btn-icon btn-save${saved ? ' saved' : ''}" data-save="${esc(uri)}"
+      aria-label="${saved ? 'お気に入りに追加済み' : 'お気に入りに追加'}">${saved ? '♥' : '♡'}</button>
+    <a class="btn-icon" href="https://open.spotify.com/track/${esc(id)}" target="_blank" rel="noopener"
+      aria-label="Spotifyで開く">↗</a>`;
+}
+
+/** 再生中・再生履歴の曲が自分のお気に入りに入っているかをまとめて確認する */
+async function refreshSaved() {
+  if (!guest.connected || !state) return;
+  const uris = [];
+  if (state.playback && state.playback.active && state.playback.track) uris.push(state.playback.track.uri);
+  if (!$('history-body').classList.contains('hidden')) for (const t of state.history) uris.push(t.uri);
+  const need = [...new Set(uris)].filter((u) => trackIdOf(u) && !savedMap.has(u) && !savedLoading.has(u));
+  if (!need.length) return;
+  need.forEach((u) => savedLoading.add(u));
+  let saved = {};
+  try {
+    const r = await jsonFetch(`/api/my/saved?clientId=${clientId}&uris=${encodeURIComponent(need.join(','))}`);
+    saved = r.saved || {};
+  } catch { /* 確認できなければ♡のまま */ }
+  need.forEach((u) => {
+    savedMap.set(u, saved[u] === true);
+    savedLoading.delete(u);
+  });
+  render();
+}
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-save]');
+  if (!btn) return;
+  const uri = btn.dataset.save;
+  if (savedMap.get(uri) === true) return;
+  if (!guest.connected) {
+    if (confirm('お気に入りに追加するには、あなたのSpotifyとの連携が必要です。連携しますか？')) location.href = guestLoginUrl();
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await jsonFetch('/api/my/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, uri }),
+    });
+    savedMap.set(uri, true);
+    render();
+  } catch (err) {
+    if (err.data && (err.data.needReconnect || err.data.needConnect)) {
+      if (confirm(err.message + '\n今から連携しますか？')) location.href = guestLoginUrl();
+    } else {
+      alert(err.message);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 function trackRow(t, opts = {}) {
   const tags = [];
   if (t.source === 'playlist' || t.addedBy == null) {
     tags.push('<span class="tag playlist">プレイリスト</span>');
-  } else if (t.clientId === clientId) {
+  } else if (t.owner === myOwner) {
     tags.push(`<span class="tag mine">${esc(t.addedBy)}</span>`);
   } else {
     tags.push(`<span class="tag">${esc(t.addedBy)}</span>`);
@@ -250,12 +345,13 @@ function trackRow(t, opts = {}) {
   if (opts.movable && !opts.queued) {
     const upDis = opts.canUp === false ? ' disabled' : '';
     const downDis = opts.canDown === false ? ' disabled' : '';
-    buttons.push(`<button class="btn-move" data-move-up="${t.id}"${upDis}>↑</button>`);
-    buttons.push(`<button class="btn-move" data-move-down="${t.id}"${downDis}>↓</button>`);
+    buttons.push(`<button class="btn-move" data-move-up="${esc(t.id)}"${upDis}>↑</button>`);
+    buttons.push(`<button class="btn-move" data-move-down="${esc(t.id)}"${downDis}>↓</button>`);
   }
   if (opts.removable && !opts.queued) {
-    buttons.push(`<button class="btn-remove" data-remove="${t.id}">✕</button>`);
+    buttons.push(`<button class="btn-remove" data-remove="${esc(t.id)}">✕</button>`);
   }
+  if (opts.actions) buttons.push(trackActions(t.uri));
   return `<li>
     ${opts.num != null ? `<span class="num">${opts.num}</span>` : ''}
     <img src="${esc(t.image || '')}" alt="" onerror="this.style.visibility='hidden'">
@@ -272,12 +368,12 @@ function bindListButtons(container) {
   container.querySelectorAll('[data-remove]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        await jsonFetch(`/api/queue/${btn.dataset.remove}?clientId=${clientId}`, { method: 'DELETE' });
+        await jsonFetch(`/api/queue/${encodeURIComponent(btn.dataset.remove)}?clientId=${clientId}`, { method: 'DELETE' });
       } catch (e) { alert(e.message); }
     });
   });
   const move = (id, dir) =>
-    jsonFetch(`/api/queue/${id}/move`, {
+    jsonFetch(`/api/queue/${encodeURIComponent(id)}/move`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ clientId, dir }),
@@ -292,6 +388,11 @@ function bindListButtons(container) {
 
 function render() {
   if (!state) return;
+  renderState();
+  refreshSaved();
+}
+
+function renderState() {
 
   $('app-version').textContent = 'バージョン ' + (state.version || '不明(古い版)');
 
@@ -302,6 +403,9 @@ function render() {
     banner.classList.remove('hidden');
   } else if (state.pollError) {
     banner.textContent = 'Spotifyとの通信でエラー: ' + state.pollError;
+    banner.classList.remove('hidden');
+  } else if (state.notice) {
+    banner.textContent = state.notice;
     banner.classList.remove('hidden');
   } else if (state.playback && !state.playback.active) {
     banner.textContent = 'Spotifyで再生中のデバイスが見つかりません。ホストのスマホ/PCのSpotifyアプリで何か1曲再生を始めてください。あとは自動でキューに繋がります。';
@@ -325,6 +429,7 @@ function render() {
         ${by}
         ${p.isPlaying ? '' : '<div class="np-paused">⏸ 一時停止中</div>'}
         <div class="muted" style="margin-top:4px;font-size:0.75rem">📱 ${esc(p.device || '')}</div>
+        <div class="np-actions">${trackActions(p.track.uri)}</div>
       </div>`;
     $('progress-wrap').classList.remove('hidden');
   } else {
@@ -335,10 +440,10 @@ function render() {
   // 次に再生。自分が追加した曲はこの一覧から直接 並べ替え / 取り消し できる
   const preview = $('preview');
   const queuedId = state.queuedTrack ? state.queuedTrack.id : null;
-  const myIds = state.preview.filter((t) => t.clientId === clientId).map((t) => t.id);
+  const myIds = state.preview.filter((t) => t.owner === myOwner).map((t) => t.id);
   preview.innerHTML = state.preview
     .map((t, i) => {
-      const mine = t.clientId === clientId;
+      const mine = t.owner === myOwner;
       const pos = mine ? myIds.indexOf(t.id) : -1;
       return trackRow(t, {
         num: i + 1,
@@ -355,7 +460,7 @@ function render() {
   bindListButtons(preview);
 
   // 履歴
-  $('history').innerHTML = state.history.map((t) => trackRow(t)).join('');
+  $('history').innerHTML = state.history.map((t) => trackRow(t, { actions: true })).join('');
   $('history-empty').classList.toggle('hidden', state.history.length > 0);
   $('history-count').textContent = state.history.length ? `（${state.history.length}曲）` : '';
 
@@ -625,6 +730,7 @@ $('pl-more').addEventListener('click', () => {
 // 再生履歴は開閉できる(初期状態は閉じる。開閉状態は端末ごとに覚えておく)
 function setHistoryOpen(open) {
   $('history-body').classList.toggle('hidden', !open);
+  if (open) refreshSaved();
   $('history-toggle').querySelector('.chev').classList.toggle('open', open);
   try {
     localStorage.setItem('jam.historyOpen', open ? '1' : '0');

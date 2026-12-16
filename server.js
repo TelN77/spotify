@@ -6,6 +6,9 @@
  * クラウド版(Cloudflare Workers)は worker/index.js。
  */
 
+// Node 18 では crypto がグローバルに無いので補う(共通ロジックが crypto.randomUUID を使う)
+if (!globalThis.crypto) globalThis.crypto = require('crypto').webcrypto;
+
 const path = require('path');
 const fs = require('fs');
 const express = require('express');

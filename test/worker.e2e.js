@@ -36,6 +36,7 @@ const player = {
   playLog: ['spotify:track:start'],
   dupeQueueEvents: [],
   tokenRequests: 0,
+  liked: new Set(),
 };
 
 function advance() {
@@ -80,9 +81,21 @@ const fake = http.createServer((req, res) => {
 
     if (p === '/api/token') {
       player.tokenRequests++;
-      return send(200, { access_token: 'AT', refresh_token: 'RT', expires_in: 3600 });
+      return send(200, {
+        access_token: 'AT',
+        refresh_token: 'RT',
+        expires_in: 3600,
+        scope: 'user-library-read user-library-modify playlist-read-private playlist-read-collaborative',
+      });
     }
     if (p === '/v1/me') return send(200, { id: 'host', display_name: 'Host' });
+    if (p === '/v1/me/library' && req.method === 'PUT') {
+      for (const u of (url.searchParams.get('uris') || '').split(',')) if (u) player.liked.add(u);
+      return send(200);
+    }
+    if (p === '/v1/me/library/contains') {
+      return send(200, (url.searchParams.get('uris') || '').split(',').map((u) => player.liked.has(u)));
+    }
     if (p === '/v1/me/player' && req.method === 'GET') {
       const c = player.current;
       const playing = !c.stoppedAt;
@@ -311,6 +324,22 @@ async function main() {
       const j = await r.json();
       assert.strictEqual(r.status, 200, JSON.stringify(j));
       assert.strictEqual(j.count, 3);
+    });
+
+    await step('ゲストがSpotify連携して、曲をお気に入りに追加できる', async () => {
+      const login = await fetch(BASE + `/login?role=guest&clientId=guest1&code=${CODE}`, { redirect: 'manual' });
+      const state = new URL(login.headers.get('location')).searchParams.get('state');
+      const cb = await fetch(BASE + `/callback?code=G&state=${state}`, { redirect: 'manual' });
+      assert.strictEqual(cb.status, 302);
+      const me = await (await api('/api/me?clientId=guest1')).json();
+      assert.strictEqual(me.connected, true);
+      assert.strictEqual(me.canSave, true);
+      const before = await (await api('/api/my/saved?clientId=guest1&uris=spotify:track:S1')).json();
+      assert.deepStrictEqual(before.saved, { 'spotify:track:S1': false });
+      const r = await api('/api/my/save', { method: 'POST', body: JSON.stringify({ clientId: 'guest1', uri: 'spotify:track:S1' }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(await r.json()));
+      const after = await (await api('/api/my/saved?clientId=guest1&uris=spotify:track:S1')).json();
+      assert.deepStrictEqual(after.saved, { 'spotify:track:S1': true });
     });
 
     await step('リクエストを追加できる', async () => {

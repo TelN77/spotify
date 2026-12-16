@@ -9,7 +9,9 @@
  */
 
 const assert = require('assert');
-const { JamRoom } = require('../core/room.js');
+const { JamRoom, ownerKey, safeImageUrl } = require('../core/room.js');
+const fs = require('fs');
+const path = require('path');
 
 const quietLog = { log() {}, warn() {}, error() {} };
 const newRoom = (opts = {}) => new JamRoom({ clientId: 'id', clientSecret: 'secret', log: quietLog, ...opts });
@@ -168,6 +170,115 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     // 取得系(GET)で壊れた応答が来た場合は、分かりやすいエラーにする
     await assert.rejects(r.api('/me/player'), /想定外の応答/);
     assert.strictEqual(calls.length, 4);
+  });
+
+  console.log('お気に入りに追加');
+
+  const libRoom = (handler) => {
+    const calls = [];
+    const r = newRoom({
+      fetch: async (url, opts = {}) => {
+        const u = new URL(url);
+        const call = `${opts.method || 'GET'} ${u.pathname.replace(/^\/v1/, '')}${u.search}`;
+        calls.push(call);
+        return handler(call);
+      },
+    });
+    return { r, calls };
+  };
+  const ok = (body) => new Response(body === undefined ? null : JSON.stringify(body), { status: 200 });
+  const err = (status, message) => new Response(JSON.stringify({ error: { status, message } }), { status });
+  const guestTok = (scope) => ({ access_token: 'g', refresh_token: 'r', expires_at: Date.now() + 3600e3, name: 'g', id: 'u', scope });
+
+  await test('連携していない人には「連携が必要」と返す', async () => {
+    const { r } = libRoom(() => ok());
+    const res = await r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:A' } }));
+    assert.strictEqual(res.status, 409);
+    assert.strictEqual(res.json.needConnect, true);
+  });
+
+  await test('新しいAPI(PUT /me/library?uris=)でお気に入りに追加する', async () => {
+    const { r, calls } = libRoom(() => ok());
+    r.guests.g1 = guestTok('user-library-read user-library-modify');
+    const res = await r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:A' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.deepStrictEqual(calls, ['PUT /me/library?uris=spotify%3Atrack%3AA']);
+  });
+
+  await test('新しいAPIが無ければ旧API(PUT /me/tracks)を使う', async () => {
+    const { r, calls } = libRoom((c) => (c.startsWith('PUT /me/library') ? err(404, 'Not found') : ok()));
+    r.guests.g1 = guestTok('user-library-modify');
+    const res = await r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:A' } }));
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(calls[1], 'PUT /me/tracks?ids=A');
+  });
+
+  await test('追加の許可が無い連携(古い連携)では、連携し直しを案内する', async () => {
+    const { r, calls } = libRoom(() => ok());
+    r.guests.g1 = guestTok('user-library-read playlist-read-private');
+    const res = await r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:A' } }));
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(res.json.needReconnect, true);
+    assert.strictEqual(calls.length, 0, '許可が無いのにSpotifyを呼んだ');
+
+    // 許可の有無が記録されていない昔の連携は、試してみて断られたら案内する
+    const b = libRoom(() => err(403, 'Insufficient client scope'));
+    b.r.guests.g1 = guestTok(undefined);
+    const res2 = await b.r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:A' } }));
+    assert.strictEqual(res2.status, 403);
+    assert.strictEqual(res2.json.needReconnect, true);
+  });
+
+  await test('お気に入りに入っているかをまとめて確認できる', async () => {
+    const { r, calls } = libRoom(() => ok([true, false]));
+    r.guests.g1 = guestTok('user-library-read user-library-modify');
+    const res = await r.handle(req({ path: '/api/my/saved', query: { clientId: 'g1', uris: 'spotify:track:A,spotify:track:B,javascript:x' } }));
+    assert.deepStrictEqual(res.json.saved, { 'spotify:track:A': true, 'spotify:track:B': false });
+    assert.strictEqual(calls[0], 'GET /me/library/contains?uris=spotify%3Atrack%3AA,spotify%3Atrack%3AB');
+  });
+
+  console.log('安全性');
+
+  await test('画面に配る状態に、端末の秘密のIDが含まれない', async () => {
+    const r = newRoom();
+    const secret = 'secret-client-id-12345';
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'taro', clientId: secret } }));
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:B', name: 'B', user: 'taro', clientId: secret } }));
+    r.queuedTrack = { ...r.pending[0], source: 'request' };
+    r.history = [{ ...r.pending[0], playedAt: 1 }];
+    const text = JSON.stringify(r.stateJson());
+    assert.ok(!text.includes(secret), '秘密のIDが漏れている');
+    assert.strictEqual(r.stateJson().pending[0].owner, ownerKey(secret));
+  });
+
+  await test('「自分の曲」の印の計算が画面側(app.js)とサーバー側で一致する', async () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+    const m = src.match(/function ownerKey\(id\) \{[\s\S]*?\n\}/);
+    assert.ok(m, 'app.js に ownerKey が無い');
+    const clientOwnerKey = new Function(m[0] + '; return ownerKey;')();
+    for (const id of ['abc', '0123456789abcdef0123456789abcdef', 'ゲスト']) {
+      assert.strictEqual(clientOwnerKey(id), ownerKey(id));
+    }
+  });
+
+  await test('リクエストの画像URLはSpotifyの画像だけ受け付ける(仕込みのある値は捨てる)', async () => {
+    assert.strictEqual(safeImageUrl('https://i.scdn.co/image/abc'), 'https://i.scdn.co/image/abc');
+    assert.strictEqual(safeImageUrl('https://image-cdn-ak.spotifycdn.com/image/abc'), 'https://image-cdn-ak.spotifycdn.com/image/abc');
+    assert.strictEqual(safeImageUrl('http://i.scdn.co/image/abc'), null);
+    assert.strictEqual(safeImageUrl('https://evil.example/x.png'), null);
+    assert.strictEqual(safeImageUrl('https://scdn.co.evil.example/x.png'), null);
+    assert.strictEqual(safeImageUrl('x" onerror="alert(1)'), null);
+    const r = newRoom();
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'u', clientId: 'c', image: 'x" onerror="alert(1)' } }));
+    assert.strictEqual(r.pending[0].image, null);
+  });
+
+  await test('1人30曲・全体200曲を超えるリクエストは断る', async () => {
+    const r = newRoom();
+    const add = (i, cid) => r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:T' + i, name: 'T', user: 'u' + cid, clientId: cid } }));
+    for (let i = 0; i < 30; i++) assert.strictEqual((await add(i, 'c1')).status, 200);
+    assert.strictEqual((await add(99, 'c1')).status, 429);
+    assert.strictEqual((await add(100, 'c2')).status, 200, '他の人は追加できる');
   });
 
   console.log('入力チェック');

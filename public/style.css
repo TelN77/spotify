@@ -203,3 +203,25 @@ input:focus { outline: 1px solid var(--green); }
   font-size: 12px;
   padding: 8px 0 32px;
 }
+
+/* 曲ごとの操作(お気に入りに追加 / Spotifyで開く) */
+.btn-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid #3a3a3a;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn-icon.saved { color: var(--green); border-color: var(--green); }
+.btn-icon:disabled { opacity: 0.5; }
+.np-actions { display: flex; gap: 4px; margin-top: 8px; }
+.np-actions .btn-icon { margin-left: 0; }

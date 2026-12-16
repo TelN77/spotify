@@ -25,9 +25,12 @@ const HOST_SCOPES = [
 
 const GUEST_SCOPES = [
   'user-library-read',
+  'user-library-modify', // 再生履歴などから「お気に入りに追加」するため
   'playlist-read-private',
   'playlist-read-collaborative',
 ].join(' ');
+
+const TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]{1,40}$/;
 
 /** 検索結果の最大件数。2026年2月の仕様変更で上限が10件に引き下げられた */
 const SEARCH_LIMIT = 10;
@@ -35,10 +38,13 @@ const SEARCH_LIMIT = 10;
 const FALLBACK_PREVIEW_COUNT = 6;
 /** 1曲が流れている間にSpotifyのキューへ入れてよい最大回数(通常は1回。補正などの余裕を見て2) */
 const MAX_ENQUEUE_PER_TRACK = 2;
+/** リクエストの上限(1人あたり・全体)。保存容量や画面が溢れないように */
+const MAX_PENDING_PER_USER = 30;
+const MAX_PENDING_TOTAL = 200;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.7';
+const APP_VERSION = '2026-12-16.8';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -145,6 +151,50 @@ function pickFrom(pendingList, lastBy, lastPlayedMap) {
   return byUser.get(chosen)[0];
 }
 
+/**
+ * 画面に配る「誰の曲か」の印。端末の秘密のID(clientId)は、それを知っていれば
+ * 他人の曲を取り消したり、他人のSpotifyライブラリを読めたりしてしまうので、そのまま配らない。
+ * public/app.js の ownerKey と同じ計算。
+ */
+function ownerKey(id) {
+  const fnv = (str, h) => {
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  };
+  return fnv(id, 0x811c9dc5) + fnv('jam:' + id, 0x811c9dc5);
+}
+
+/**
+ * Spotifyの曲オブジェクトが指定URIの曲か。
+ * 地域によっては同じ曲が別のIDに差し替えて再生される(relinking)ので、元のIDでも一致とみなす。
+ */
+function isSameTrack(obj, uri) {
+  if (!obj || !uri) return false;
+  return obj.uri === uri || !!(obj.linked_from && obj.linked_from.uri === uri);
+}
+
+/** 画面に配る形にする(秘密のIDを取り除き、印に置き換える) */
+function publicItem(t) {
+  if (!t) return t;
+  const { clientId, ...rest } = t;
+  return { ...rest, owner: clientId ? ownerKey(clientId) : null };
+}
+
+/** Spotifyの画像配信元のURLだけ受け付ける(他のサイトの画像を全員の画面に出させない) */
+function safeImageUrl(u) {
+  try {
+    const url = new URL(String(u));
+    if (url.protocol !== 'https:') return null;
+    if (!/(^|\.)(scdn\.co|spotifycdn\.com)$/.test(url.hostname)) return null;
+    return url.toString().slice(0, 500);
+  } catch {
+    return null;
+  }
+}
+
 /** 文字列の比較で処理時間から一致度が漏れないようにする */
 function safeEqual(a, b) {
   const x = String(a || '');
@@ -209,6 +259,12 @@ class JamRoom {
     this.enqueuedThisTrack = 0;
     /** Spotifyのアクセス制限(429)が解けるまでの時刻 */
     this.rateLimitedUntil = 0;
+    /** いまSpotifyへ送っている途中のリクエスト(この間は取り消し・並べ替え不可) */
+    this.sendingId = null;
+    /** 同じ曲の投入が続けて失敗した回数 { uri, count } */
+    this.enqueueFail = null;
+    /** 画面に一時的に出すお知らせ { text, at } */
+    this.notice = null;
     this.authError = null;
     this.lastTrackUri = null;
     this.lastProgressMs = null;
@@ -609,33 +665,68 @@ class JamRoom {
     // すでに同じ曲がSpotifyのキューに入っていれば投入しない(二重投入=同じ曲の連続再生を防ぐ)
     // Spotifyのキュー一覧には、自分で入れた曲のあとに「再生中のプレイリストやアルバムの続き」も並び、
     // 件数合わせで同じ曲が繰り返されることもある。なので「先頭にある = 次に流れる」場合だけ投入済みとみなす
-    const q = await this.getSpotifyQueue();
-    const isNext = (list) => !!(list && list.length && list[0].uri === next.uri);
-    const count = (list) => (list ? list.filter((t) => t.uri === next.uri).length : null);
-    if (isNext(q)) {
-      this.log.log('[queue] 既にキューの先頭にあるため投入をスキップ:', next.name);
-    } else {
-      // 安全装置: 1曲の間にキューへ入れるのは本来1曲だけ。何が起きても積み上がらないようにする
-      if (this.enqueuedThisTrack >= MAX_ENQUEUE_PER_TRACK) {
-        this.log.warn('[queue] 1曲の間に投入しすぎのため、この曲が終わるまで投入を止めます:', next.name);
-        return false;
+    this.sendingId = next.id;
+    try {
+      const q = await this.getSpotifyQueue();
+      const isNext = (list) => !!(list && list.length && isSameTrack(list[0], next.uri));
+      const count = (list) => (list ? list.filter((t) => isSameTrack(t, next.uri)).length : null);
+      if (isNext(q)) {
+        this.log.log('[queue] 既にキューの先頭にあるため投入をスキップ:', next.name);
+      } else {
+        // 安全装置: 1曲の間にキューへ入れるのは本来1曲だけ。何が起きても積み上がらないようにする
+        if (this.enqueuedThisTrack >= MAX_ENQUEUE_PER_TRACK) {
+          this.log.warn('[queue] 1曲の間に投入しすぎのため、この曲が終わるまで投入を止めます:', next.name);
+          return false;
+        }
+        this.enqueuedThisTrack++;
+        try {
+          await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
+        } catch (e) {
+          // 失敗に見えても実際には入っていることがある。確かめて、本当に入っていない場合だけ失敗にする
+          if (e.status === 429) throw e;
+          const after = await this.getSpotifyQueue();
+          const before = count(q);
+          const added = isNext(after) || (before !== null && after && count(after) > before);
+          if (!added) {
+            this.enqueuedThisTrack--; // 実際には入っていないので数えない
+            if (this.isTrackRejected(e)) {
+              const n = this.enqueueFail && this.enqueueFail.uri === next.uri ? this.enqueueFail.count + 1 : 1;
+              this.enqueueFail = { uri: next.uri, count: n };
+              // 地域で再生できない・削除された曲などは何度やっても入らない。止まらないよう飛ばす
+              if (n >= 3) {
+                this.dropUnplayable(next);
+                return false;
+              }
+            }
+            throw e;
+          }
+          this.log.warn('[queue] 投入はエラー応答だったが、実際にはキューに入っていた:', next.name);
+        }
       }
-      this.enqueuedThisTrack++;
-      try {
-        await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
-      } catch (e) {
-        // 失敗に見えても実際には入っていることがある。確かめて、本当に入っていない場合だけ失敗にする
-        if (e.status === 429) throw e;
-        const after = await this.getSpotifyQueue();
-        const before = count(q);
-        const added = isNext(after) || (before !== null && after && count(after) > before);
-        if (!added) throw e;
-        this.log.warn('[queue] 投入はエラー応答だったが、実際にはキューに入っていた:', next.name);
-      }
+      this.enqueueFail = null;
+      this.queuedTrack = next;
+      this.commitPick(next);
+      return true;
+    } finally {
+      this.sendingId = null;
     }
-    this.queuedTrack = next;
-    this.commitPick(next);
-    return true;
+  }
+
+  /** その曲自体がSpotifyに受け付けられない種類のエラーか(端末がない・Premiumでない等は除く) */
+  isTrackRejected(e) {
+    return (e.status === 400 || e.status === 404) && !/device|premium/i.test(String(e.message));
+  }
+
+  /** 再生できない曲を飛ばす(リクエストなら取り下げ、プレイリストなら次の曲へ) */
+  dropUnplayable(item) {
+    if (item.source === 'request') this.pending = this.pending.filter((t) => t.id !== item.id);
+    else this.commitPick(item);
+    if (this.queuedTrack && this.queuedTrack.id === item.id) this.queuedTrack = null;
+    this.enqueueFail = null;
+    this.notice = { text: `「${item.name}」はSpotifyで再生できない曲だったため飛ばしました`, at: this.now() };
+    this.log.warn('[queue] 再生できない曲を飛ばしました:', item.name);
+    this.persist();
+    this.onChange();
   }
 
   /**
@@ -645,7 +736,7 @@ class JamRoom {
    */
   async forcePlay(track) {
     const q = await this.getSpotifyQueue();
-    if (q && q.length && q[0].uri === track.uri) {
+    if (q && q.length && isSameTrack(q[0], track.uri)) {
       await this.api('/me/player/next', { method: 'POST' });
     } else {
       await this.api('/me/player/play', {
@@ -711,7 +802,7 @@ class JamRoom {
       // 投入した曲が始まったか。曲が変わった瞬間を取り逃しても、
       // 「投入した曲が冒頭を再生中」なら開始済みとみなす(同じ曲を続けて選んだ場合の取りこぼし対策)
       const qt = this.queuedTrack;
-      const queuedStarted = qt && cur.uri === qt.uri && (boundary || st.progress_ms < 10000);
+      const queuedStarted = qt && isSameTrack(cur, qt.uri) && (boundary || st.progress_ms < 10000);
 
       if (queuedStarted) {
         this.markQueuedAsPlayed();
@@ -722,7 +813,17 @@ class JamRoom {
         if (target) {
           this.log.log('[player] 想定外の再生を検知 → 補正:', target.name);
           this.correctionCooldownUntil = this.now() + 10000;
-          await this.forcePlay(target);
+          this.sendingId = target.id;
+          try {
+            await this.forcePlay(target);
+          } catch (e) {
+            if (!this.isTrackRejected(e)) throw e;
+            this.dropUnplayable(target);
+            this.onChange();
+            return;
+          } finally {
+            this.sendingId = null;
+          }
           if (target !== this.queuedTrack) this.commitPick(target);
           this.queuedTrack = target;
           this.markQueuedAsPlayed();
@@ -798,16 +899,17 @@ class JamRoom {
     const fb = this.fallback;
     return {
       version: APP_VERSION,
+      notice: this.notice && this.now() - this.notice.at < 3 * 60 * 1000 ? this.notice.text : null,
       authorized: !!this.tokens,
       host: this.hostProfile ? this.hostProfile.display_name : null,
       authError: this.authError,
       pollError: this.pollErr,
       playback: this.playback,
-      queuedTrack: qt,
+      queuedTrack: publicItem(qt),
       lastPlayedBy: this.lastPlayedBy,
-      pending: this.pending.map((t) => ({ ...t, queued: !!(qt && qt.id === t.id) })),
-      preview: this.computePreview(10),
-      history: this.history.slice(0, 10),
+      pending: this.pending.map((t) => ({ ...publicItem(t), queued: !!(qt && qt.id === t.id) })),
+      preview: this.computePreview(10).map(publicItem),
+      history: this.history.slice(0, 10).map(publicItem),
       fallback: fb
         ? { id: fb.id, name: fb.name, image: fb.image, count: fb.tracks.length, pointer: fb.pointer }
         : null,
@@ -853,6 +955,8 @@ class JamRoom {
       if (path === '/api/my/liked' && method === 'GET') return await this.guestLiked(query);
       if (path === '/api/my/playlists' && method === 'GET') return await this.guestPlaylists(query);
       if (path === '/api/my/playlist-tracks' && method === 'GET') return await this.guestPlaylistTracks(query);
+      if (path === '/api/my/save' && method === 'POST') return await this.guestSave(body);
+      if (path === '/api/my/saved' && method === 'GET') return await this.guestSaved(query);
       if (path === '/api/queue' && method === 'POST') return this.addRequest(body);
       let m = path.match(/^\/api\/queue\/([^/]+)$/);
       if (m && method === 'DELETE') return this.removeRequest(decodeURIComponent(m[1]), body.clientId || query.clientId);
@@ -906,7 +1010,7 @@ class JamRoom {
       const t = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: this.now() + j.expires_in * 1000 };
       if (st.role === 'guest') {
         const me = await this.apiWith(t, '/me');
-        this.guests[st.clientId] = { ...t, name: me.display_name || 'guest', id: me.id };
+        this.guests[st.clientId] = { ...t, name: me.display_name || 'guest', id: me.id, scope: j.scope || '' };
         this.persist();
         return { status: 302, redirect: '/#connected' };
       }
@@ -952,7 +1056,67 @@ class JamRoom {
 
   guestStatus(query) {
     const g = this.guestOf(query);
-    return json({ connected: !!g, name: g ? g.name : null });
+    return json({ connected: !!g, name: g ? g.name : null, canSave: g ? this.guestCanSave(g) : false });
+  }
+
+  /** お気に入りへの追加を許可されているか(古いバージョンで連携した人は不明 = null) */
+  guestCanSave(g) {
+    if (g.scope == null) return null;
+    return String(g.scope).split(' ').includes('user-library-modify');
+  }
+
+  /**
+   * ゲスト自身のお気に入り(Liked Songs)に曲を追加する。
+   * 2026年2月の仕様変更で PUT /me/tracks は PUT /me/library?uris=... に置き換わった。
+   */
+  async guestSave(body) {
+    const g = this.guestOf(body);
+    if (!g) return json({ error: 'お気に入りに追加するには、あなたのSpotifyとの連携が必要です', needConnect: true }, 409);
+    const uri = String(body.uri || '');
+    if (!TRACK_URI_RE.test(uri)) return json({ error: '曲のURIが不正です' }, 400);
+    const reconnect = {
+      error: 'お気に入りに追加するには、Spotifyとの連携をやり直してください(追加の許可が必要です)',
+      needReconnect: true,
+    };
+    if (this.guestCanSave(g) === false) return json(reconnect, 403);
+    try {
+      await this.apiWith(g, '/me/library?uris=' + encodeURIComponent(uri), { method: 'PUT' });
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) {
+        // 新しいAPIが使えない場合は旧API
+        await this.apiWith(g, '/me/tracks?ids=' + uri.split(':')[2], { method: 'PUT' });
+      } else if (e.status === 401 || e.status === 403) {
+        this.log.warn('[guest] お気に入り追加を拒否された:', e.message);
+        return json(reconnect, 403);
+      } else {
+        throw e;
+      }
+    }
+    return json({ ok: true });
+  }
+
+  /** ゲストのお気に入りに入っているか(最大40曲まとめて確認) */
+  async guestSaved(query) {
+    const g = this.guestOf(query);
+    if (!g) return json({ saved: {} });
+    const uris = [...new Set(String(query.uris || '').split(','))].filter((u) => TRACK_URI_RE.test(u)).slice(0, 40);
+    if (!uris.length) return json({ saved: {} });
+    let flags = null;
+    try {
+      flags = await this.apiWith(g, '/me/library/contains?uris=' + uris.map(encodeURIComponent).join(','));
+    } catch (e) {
+      if (e.status === 404 || e.status === 405) {
+        try {
+          flags = await this.apiWith(g, '/me/tracks/contains?ids=' + uris.map((u) => u.split(':')[2]).join(','));
+        } catch {
+          flags = null;
+        }
+      }
+      // 確認できなくても致命的ではない(♡のまま表示する)
+    }
+    const saved = {};
+    if (Array.isArray(flags)) uris.forEach((u, i) => (saved[u] = !!flags[i]));
+    return json({ saved });
   }
 
   guestDisconnect(body) {
@@ -1007,19 +1171,27 @@ class JamRoom {
   // ---- リクエストキュー操作 ----
 
   addRequest(body) {
-    const { uri, name, artists, image, durationMs, user, clientId, trackId } = body;
+    const { uri, name, artists, image, durationMs, user, clientId } = body;
     if (!uri || !user || !clientId) return json({ error: 'uri / user / clientId は必須です' }, 400);
-    if (!/^spotify:track:[A-Za-z0-9]+$/.test(String(uri))) return json({ error: '曲のURIが不正です' }, 400);
+    if (!TRACK_URI_RE.test(String(uri))) return json({ error: '曲のURIが不正です' }, 400);
+    const cid = String(clientId).slice(0, 100);
+    if (this.pending.length >= MAX_PENDING_TOTAL) {
+      return json({ error: `リクエストが${MAX_PENDING_TOTAL}曲たまっています。流れるまで少し待ってください` }, 429);
+    }
+    if (this.pending.filter((t) => t.clientId === cid).length >= MAX_PENDING_PER_USER) {
+      return json({ error: `1人がリクエストできるのは${MAX_PENDING_PER_USER}曲までです` }, 429);
+    }
+    const ms = Number(durationMs);
     const item = {
       id: crypto.randomUUID(),
       uri: String(uri),
-      trackId: trackId || null,
+      trackId: String(uri).split(':')[2],
       name: String(name || uri).slice(0, 200),
       artists: String(artists || '').slice(0, 200),
-      image: image || null,
-      durationMs: durationMs || null,
-      addedBy: String(user).slice(0, 40),
-      clientId: String(clientId),
+      image: image ? safeImageUrl(image) : null,
+      durationMs: Number.isFinite(ms) && ms > 0 && ms < 24 * 3600e3 ? Math.round(ms) : null,
+      addedBy: String(user).trim().slice(0, 40) || '名無し',
+      clientId: cid,
       addedAt: this.now(),
     };
     this.pending.push(item);
@@ -1033,7 +1205,7 @@ class JamRoom {
   removeRequest(id, clientId) {
     const item = this.pending.find((t) => t.id === id);
     if (!item) return json({ error: 'not found' }, 404);
-    if (this.queuedTrack && this.queuedTrack.id === item.id) {
+    if ((this.queuedTrack && this.queuedTrack.id === item.id) || this.sendingId === item.id) {
       return json({ error: 'この曲はすでにSpotifyのキューに送られたため取り消せません' }, 409);
     }
     if (item.clientId !== clientId) return json({ error: '自分が追加した曲だけ削除できます' }, 403);
@@ -1050,7 +1222,7 @@ class JamRoom {
     if (!item) return json({ error: 'not found' }, 404);
     if (item.clientId !== clientId) return json({ error: '自分が追加した曲だけ並べ替えできます' }, 403);
     const qt = this.queuedTrack;
-    if (qt && qt.id === item.id) {
+    if ((qt && qt.id === item.id) || this.sendingId === item.id) {
       return json({ error: 'この曲はすでにSpotifyのキューに送られたため動かせません' }, 409);
     }
     const mine = this.pending
@@ -1135,6 +1307,9 @@ class JamRoom {
 module.exports = {
   JamRoom,
   APP_VERSION,
+  ownerKey,
+  publicItem,
+  safeImageUrl,
   pickFrom,
   trackInfo,
   extractTracks,

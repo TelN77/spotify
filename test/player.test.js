@@ -38,6 +38,14 @@ function createFakePlayer() {
     context: null,
     /** 次の1回だけ 429(アクセス制限)を返す: { path, retryAfter } */
     rateLimitOnce: null,
+    /** キューに入れられない曲(地域で再生不可・削除済みなど) */
+    rejectUris: new Set(),
+    /** キュー投入のエラーメッセージ(端末なし等の再現用) */
+    rejectMessage: 'Non existing id',
+    /** 地域による曲IDの差し替え(relinking): { 元のURI: 実際に再生されるURI } */
+    relink: {},
+    /** キュー投入の応答を遅らせる(ミリ秒) */
+    postDelayMs: 0,
   };
 
   /** ホストがSpotifyアプリでプレイリストの index 番目の曲から再生を始める */
@@ -112,13 +120,15 @@ function installFakeFetch(player) {
 
     if (p === '/me/player' && method === 'GET') {
       if (!player.current) return json(null, 204);
+      const relinked = player.relink[player.current.uri];
       return json({
         is_playing: player.isPlaying,
         progress_ms: player.progressMs,
         repeat_state: player.repeatState,
         device: { name: 'FakeDevice' },
         item: {
-          uri: player.current.uri,
+          uri: relinked || player.current.uri,
+          linked_from: relinked ? { uri: player.current.uri } : undefined,
           id: player.current.uri.split(':').pop(),
           name: player.current.uri.split(':').pop(),
           duration_ms: player.current.duration_ms,
@@ -139,12 +149,18 @@ function installFakeFetch(player) {
       }
       return json({
         currently_playing: player.current ? { uri: player.current.uri } : null,
-        queue: items.map((uri) => ({ uri, name: uri })),
+        queue: items.map((uri) =>
+          player.relink[uri] ? { uri: player.relink[uri], linked_from: { uri }, name: uri } : { uri, name: uri }
+        ),
       });
     }
 
     if (p === '/me/player/queue' && method === 'POST') {
       const uri = u.searchParams.get('uri');
+      if (player.postDelayMs) await new Promise((r) => setTimeout(r, player.postDelayMs));
+      if (player.rejectUris.has(uri)) {
+        return json({ error: { status: 404, message: player.rejectMessage } }, 404);
+      }
       // 本当に失敗するケース(キューに入らない)
       if (player.queuePostFails > 0) {
         player.queuePostFails--;
@@ -574,6 +590,82 @@ function assertNoDuplicateQueueing(player) {
     await pollTick();
     assert.ok(player.apiCalls.length > callsAfterLimit, '制限が解けても再開しない');
     assert.strictEqual(room.pollErr, null);
+  });
+
+  console.log('再生できない曲・地域差し替え・同時操作');
+
+  await test('プレイリストに再生できない曲があっても止まらずに飛ばす', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    const uris = plUris('P', 4);
+    _state.setFallback(fallbackOf(uris));
+    player.rejectUris.add('spotify:track:P2');
+
+    await simulate(player, { seconds: 60 * 10 });
+
+    assert.deepStrictEqual(names(player.playLog).slice(1, 4), ['P1', 'P3', 'P4'], names(player.playLog).join(','));
+    assert.ok(/P2/.test(room.notice && room.notice.text), 'お知らせが出ていない');
+  });
+
+  await test('再生できない曲のリクエストは取り下げて、次のリクエストに進む', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    _state.addPending(req('BAD', 'taro', 'c1'));
+    _state.addPending(req('GOOD', 'hana', 'c2'));
+    player.rejectUris.add('spotify:track:BAD');
+
+    await simulate(player, { seconds: 60 * 4 });
+
+    assert.ok(!player.playLog.includes('spotify:track:BAD'));
+    assert.ok(player.playLog.includes('spotify:track:GOOD'), names(player.playLog).join(','));
+    assert.strictEqual(_state.get().pending.length, 0);
+  });
+
+  await test('「端末が見つからない」等のエラーではリクエストを取り下げない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    _state.addPending(req('A1', 'taro', 'c1'));
+    player.rejectUris.add('spotify:track:A1');
+    player.rejectMessage = 'Player command failed: No active device found';
+
+    for (let i = 0; i < 6; i++) await pollTick();
+
+    assert.strictEqual(_state.get().pending.length, 1, 'リクエストが消えた');
+  });
+
+  await test('地域で曲IDが差し替えられて再生されても、同じ曲として扱う(切り替え直さない)', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    player.relink['spotify:track:A1'] = 'spotify:track:A1jp';
+    _state.addPending(req('A1', 'taro', 'c1'));
+    _state.addPending(req('B1', 'hana', 'c2'));
+
+    await simulate(player, { seconds: 60 * 8 });
+
+    assert.strictEqual(corrections(player), 0, '曲の切り替え直しが発生した');
+    assert.deepStrictEqual(names(player.playLog).slice(1, 3), ['A1', 'B1']);
+    assert.strictEqual(room.history.filter((h) => h.name === 'A1').length, 1);
+  });
+
+  await test('Spotifyへ送っている最中の曲は取り消せない(送信と取り消しがぶつからない)', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    player.postDelayMs = 200;
+    _state.addPending(req('A1', 'taro', 'c1'));
+
+    const polling = pollTick();
+    await new Promise((r) => setTimeout(r, 50)); // 送信の途中
+    const res = await room.handle({ method: 'DELETE', path: '/api/queue/id-A1', query: { clientId: 'c1' }, body: {}, origin: 'x', code: '' });
+    await polling;
+
+    assert.strictEqual(res.status, 409);
+    assert.strictEqual(player.queue[0].uri, 'spotify:track:A1');
+    assert.strictEqual(room.queuedTrack.id, 'id-A1');
   });
 
   console.log('パーティーの再現(ランダムな操作を長時間続ける)');
