@@ -935,6 +935,62 @@ function assertNoDuplicateQueueing(player) {
 
   console.log('名前とスマホごとの交代');
 
+  await test('ホストの連携を解除すると、Spotifyを一切操作しない(再ログインで続きから再開)', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    player.progressMs = 1000;
+    _state.addPending(req('A1', 'taro', 'c1'));
+    _state.addPending(req('B1', 'hana', 'c2'));
+    await pollTick();
+    assert.strictEqual(room.queuedTrack && room.queuedTrack.name, 'A1');
+
+    const res = await room.handle({ method: 'POST', path: '/api/host/disconnect', query: {}, body: {} });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(room.tokens, null);
+    assert.strictEqual(room.snapshot().tokens, null, 'ログイン情報が保存に残っている');
+    assert.strictEqual(room.queuedTrack, null);
+    assert.strictEqual(room.pending.length, 2, 'リクエストが消えた');
+    const s = room.stateJson();
+    assert.strictEqual(s.authorized, false);
+    assert.strictEqual(s.playback.active, false);
+
+    // 解除中: ホストがSpotifyアプリで好きな曲を流しても、アプリは何もしない
+    const calls = player.apiCalls.length;
+    player.play('spotify:track:hostPick');
+    await simulate(player, { seconds: 30 });
+    player.play('spotify:track:hostPick2');
+    await simulate(player, { seconds: 30 });
+    assert.strictEqual(player.apiCalls.length, calls, '解除後にSpotifyを操作した: ' + player.apiCalls.slice(calls).join(', '));
+    assert.strictEqual(player.current.uri, 'spotify:track:hostPick2');
+
+    // 再ログイン: 続きから再開する(「次に再生」に残っていたA1は入れ直さない)
+    setupTokens();
+    await simulate(player, { seconds: 400 });
+    assertNoDuplicateQueueing(player);
+    const after = player.playLog.slice(player.playLog.indexOf('spotify:track:hostPick2') + 1);
+    assert.deepStrictEqual(after.slice(0, 2), ['spotify:track:A1', 'spotify:track:B1']);
+    assert.strictEqual(room.pending.length, 0);
+  });
+
+  await test('再生の確認の途中で連携を解除しても、再生状態が残らない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    player.progressMs = 1000;
+    player.postDelayMs = 100;
+    _state.addPending(req('A1', 'taro', 'c1'));
+    const tick = pollTick(); // キューへの投入の応答待ちの間に解除する
+    await new Promise((r) => setTimeout(r, 30));
+    await room.handle({ method: 'POST', path: '/api/host/disconnect', query: {}, body: {} });
+    await tick;
+    assert.strictEqual(room.tokens, null);
+    assert.strictEqual(room.queuedTrack, null, '解除後に投入済みの印が残った');
+    assert.strictEqual(room.stateJson().playback.active, false, '解除後に再生中の表示が残った');
+    assert.strictEqual(room.stateJson().pollError, null);
+    assert.strictEqual(room.pending.length, 1);
+  });
+
   await test('同じ名前は別のスマホでは登録できない(表記揺れも同じとみなす)', async () => {
     let r = await post('/api/name', { name: 'たろう', clientId: 'c1' });
     assert.strictEqual(r.status, 200);

@@ -86,6 +86,7 @@ const fake = http.createServer((req, res) => {
       res.end(obj === undefined ? '' : JSON.stringify(obj));
     };
     const p = url.pathname;
+    player.requestCount = (player.requestCount || 0) + 1;
     advance();
 
     if (p === '/api/token') {
@@ -461,6 +462,24 @@ async function main() {
       await sleep(TRACK_MS * 2 + 1000);
       assert.ok(player.playLog.length > before, '再起動後に再生が進んでいない');
       assert.deepStrictEqual(player.dupeQueueEvents, []);
+    });
+
+    await step('ホストの連携を解除すると、Spotifyへのアクセスが止まる(再起動後も)', async () => {
+      const r = await api('/api/host/disconnect', { method: 'POST' });
+      assert.strictEqual(r.status, 200);
+      const s = await (await api('/api/state')).json();
+      assert.strictEqual(s.authorized, false);
+      await sleep(3000); // 解除の直前に始まっていた確認が終わるのを待つ
+      const before = player.requestCount;
+      await sleep(TRACK_MS + 2000);
+      assert.strictEqual(player.requestCount, before, '解除後もSpotifyにアクセスしている');
+      await stopWorker(worker);
+      worker = startServer(TARGET, persistDir);
+      await waitForWorker(worker);
+      const s2 = await (await api('/api/state')).json();
+      assert.strictEqual(s2.authorized, false, '再起動したら連携が戻ってしまった');
+      await sleep(2000);
+      assert.strictEqual(player.requestCount, before, '再起動後にSpotifyにアクセスしている');
     });
   } catch (e) {
     failures++;

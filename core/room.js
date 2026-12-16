@@ -60,7 +60,7 @@ const LOCAL_SWITCH_MS = 2000;
 /** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
 const LOCAL_CHECK_MS = 8000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.10';
+const APP_VERSION = '2026-12-16.11';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -374,6 +374,8 @@ class JamRoom {
      */
     this.pollBusy = false;
     this.pollAgain = false;
+    /** 再生の確認の途中でホストの連携が解除された(確認が終わったら再生状態を消し直す) */
+    this.disconnectedDuringPoll = false;
     /** 保存すべき変更があるか(クラウド版はこれを見て保存する) */
     this.dirty = false;
   }
@@ -1166,6 +1168,14 @@ class JamRoom {
       }
     } finally {
       this.pollBusy = false;
+      // 確認の途中で連携が解除された場合、その確認が書き戻した再生状態を消し直す
+      if (this.disconnectedDuringPoll) {
+        this.disconnectedDuringPoll = false;
+        if (!this.tokens) {
+          this.resetHostRuntime();
+          this.onChange();
+        }
+      }
     }
   }
 
@@ -1254,6 +1264,7 @@ class JamRoom {
       m = path.match(/^\/api\/queue\/([^/]+)\/move$/);
       if (m && method === 'POST') return this.moveRequest(decodeURIComponent(m[1]), body);
       if (path === '/api/host/playlists' && method === 'GET') return await this.hostPlaylists(query);
+      if (path === '/api/host/disconnect' && method === 'POST') return this.hostDisconnect();
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
       if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
@@ -1317,6 +1328,45 @@ class JamRoom {
       this.authError = String(e.message || e);
       this.persist();
       return htmlPage(500, 'ログインに失敗しました: ' + escapeHtml(this.authError));
+    }
+  }
+
+  /**
+   * ホストのSpotify連携を解除する。保存していたログイン情報を消すので、
+   * この後アプリはSpotifyの再生を一切操作しない(Spotifyアプリで自由に曲順を変えられる)。
+   * リクエスト待ちの曲とプレイリストの設定は残し、もう一度ログインすれば続きから再開する。
+   */
+  hostDisconnect() {
+    if (!this.tokens) return json({ ok: true });
+    this.tokens = null;
+    this.authError = null;
+    this.resetHostRuntime();
+    if (this.pollBusy) this.disconnectedDuringPoll = true;
+    this.notice = {
+      text: 'ホストのSpotify連携を解除しました。このアプリはSpotifyを操作しません（また使うときはホスト設定からログイン）',
+      at: this.now(),
+    };
+    this.persist();
+    this.onChange();
+    return json({ ok: true });
+  }
+
+  /** ホストのSpotifyに紐づく、その場限りの再生状態を消す */
+  resetHostRuntime() {
+    this.hostProfile = null;
+    this.playback = { active: false };
+    this.pollErr = null;
+    this.localCheck = null;
+    this.lastTrackUri = null;
+    this.lastProgressMs = null;
+    this.enqueuedThisTrack = 0;
+    this.enqueueFail = null;
+    this.correctionCooldownUntil = 0;
+    // Spotifyの「次に再生」に入れた曲はSpotify側に残る(APIでは消せない)。
+    // リクエスト曲はリクエスト待ちに残っているので、再ログイン後にあらためて流す
+    if (this.queuedTrack) {
+      this.queuedTrack = null;
+      this.persist();
     }
   }
 

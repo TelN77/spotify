@@ -428,7 +428,9 @@ function renderState() {
   // バナー
   const banner = $('banner');
   if (!state.authorized) {
-    banner.textContent = 'ホストがまだSpotifyにログインしていません。「ホスト設定」からログインしてください。';
+    // 連携を解除した直後は、そのお知らせを優先して出す
+    banner.textContent =
+      state.notice || 'ホストのSpotifyが連携されていません。「ホスト設定」からホストがログインしてください。';
     banner.classList.remove('hidden');
   } else if (state.pollError) {
     banner.textContent = 'Spotifyとの通信でエラー: ' + state.pollError;
@@ -495,15 +497,23 @@ function renderState() {
 
   // ホスト設定
   const auth = $('auth-area');
+  let authHtml;
   if (state.authorized) {
-    auth.innerHTML = `<div class="muted">✅ Spotify連携済み${state.host ? '（' + esc(state.host) + '）' : ''}</div>`;
+    authHtml = `<div class="muted">✅ Spotify連携済み${state.host ? '（' + esc(state.host) + '）' : ''}</div>
+      <button id="host-disconnect" class="btn btn-wide" style="margin-top:8px">🔌 ホストの連携を解除する</button>
+      <div class="muted" style="margin-top:6px;font-size:0.75rem">解除すると、このアプリはSpotifyを操作しなくなり、Spotifyアプリで自由に曲順を変えられます。リクエストは残り、もう一度ログインすると続きから再開します。</div>`;
   } else {
-    auth.innerHTML = `<a class="btn btn-primary" href="${esc(withCode('/login'))}">Spotifyでログイン（ホストのみ）</a>
+    authHtml = `<a class="btn btn-primary" href="${esc(withCode('/login'))}">Spotifyでログイン（ホストのみ）</a>
       <div class="muted" style="margin-top:8px">${
         location.protocol === 'https:'
           ? '※ 音楽を流すSpotifyアカウントの持ち主（ホスト）だけが押してください'
           : '※ この操作はサーバーを動かしているPC上のブラウザ（http://127.0.0.1:8888）で行ってください'
       }</div>`;
+  }
+  // 状態は数秒ごとに届くので、中身が変わったときだけ描き直す(押している最中にボタンが消えないように)
+  if (auth.dataset.rendered !== authHtml) {
+    auth.innerHTML = authHtml;
+    auth.dataset.rendered = authHtml;
   }
   const fb = state.fallback;
   let info = fb ? `設定中: ${fb.name}（${fb.count}曲）` : '未設定';
@@ -966,6 +976,27 @@ $('playlist-save').addEventListener('click', async () => {
     $('playlist-input').value = '';
   } catch (e) {
     $('playlist-info').textContent = 'エラー: ' + e.message;
+  }
+});
+
+$('auth-area').addEventListener('click', async (e) => {
+  const btn = e.target.closest('#host-disconnect');
+  if (!btn) return;
+  const ok = confirm(
+    'ホストのSpotify連携を解除しますか？\n\n' +
+      '・このアプリはSpotifyの再生を操作しなくなります（Spotifyアプリで自由に曲順を変えられます）\n' +
+      '・リクエストとプレイリストの設定は残ります\n' +
+      '・また使うときは、ホストがもう一度「Spotifyでログイン」を押してください\n' +
+      '・Spotifyの「次に再生」にすでに入っている曲は残ります'
+  );
+  if (!ok) return;
+  btn.disabled = true;
+  try {
+    await jsonFetch('/api/host/disconnect', { method: 'POST' });
+    applyState(await jsonFetch('/api/state'));
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false;
   }
 });
 
