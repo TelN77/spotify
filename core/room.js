@@ -33,6 +33,8 @@ const GUEST_SCOPES = [
 const SEARCH_LIMIT = 10;
 /** 「次に再生」に見せるフォールバックプレイリストの曲数 */
 const FALLBACK_PREVIEW_COUNT = 6;
+/** 1曲が流れている間にSpotifyのキューへ入れてよい最大回数(通常は1回。補正などの余裕を見て2) */
+const MAX_ENQUEUE_PER_TRACK = 2;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
@@ -201,6 +203,8 @@ class JamRoom {
     this.pendingPlaylistRestore = null;
     this.playback = { active: false };
     this.pollErr = null;
+    /** 今の曲が流れている間にSpotifyのキューへ投入した回数(積み上がり防止の安全装置) */
+    this.enqueuedThisTrack = 0;
     this.authError = null;
     this.lastTrackUri = null;
     this.lastProgressMs = null;
@@ -348,7 +352,17 @@ class JamRoom {
       this.log.error(`[spotify] ${res.status} ${key} ${text.slice(0, 300)}`);
       throw err;
     }
-    return text ? JSON.parse(text) : null;
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      // キュー追加・スキップなどの操作系APIは、成功時に空(204)ではなく
+      // JSONでない文字列(例: "yc2goXWrtw...")を返すことがある。操作は成功しているので結果なしとして扱う
+      if ((opts.method || 'GET').toUpperCase() !== 'GET') return null;
+      const err = new Error(`Spotify API ${res.status} (${key}): 想定外の応答 ${text.slice(0, 100)}`);
+      err.status = res.status;
+      throw err;
+    }
   }
 
   api(pathname, opts) {
@@ -451,24 +465,37 @@ class JamRoom {
   // 交通整理
   // -------------------------------------------------------------------------
 
+  /**
+   * 次に流すべき曲を選ぶ(状態は変えない)。
+   * プレイリストの読み進め位置は、Spotifyへの投入が確定してから commitPick で進める。
+   * 先に進めてしまうと、投入が失敗扱いになるたびに別の曲が次々とキューへ入ってしまう。
+   */
   pickNext() {
     const req = pickFrom(this.pending, this.lastPlayedBy, this.userLastPlayedAt);
     if (req) return { ...req, source: 'request' };
     const fb = this.fallback;
     if (fb && fb.tracks.length) {
-      const t = fb.tracks[fb.pointer % fb.tracks.length];
-      fb.pointer = (fb.pointer + 1) % fb.tracks.length;
-      this.persist();
+      const index = fb.pointer % fb.tracks.length;
       return {
         id: 'pl-' + crypto.randomUUID(),
-        ...t,
+        ...fb.tracks[index],
         addedBy: null,
         clientId: null,
         addedAt: this.now(),
         source: 'playlist',
+        playlistIndex: index,
       };
     }
     return null;
+  }
+
+  /** pickNext で選んだ曲が実際に使われたことを確定する */
+  commitPick(next) {
+    const fb = this.fallback;
+    if (next.source === 'playlist' && fb && fb.tracks.length) {
+      fb.pointer = (next.playlistIndex + 1) % fb.tracks.length;
+    }
+    this.persist();
   }
 
   computePreview(count = 20) {
@@ -521,13 +548,27 @@ class JamRoom {
   async enqueueToSpotify(next) {
     // すでに同じ曲がSpotifyのキューに入っていれば投入しない(二重投入=同じ曲の連続再生を防ぐ)
     const q = await this.getSpotifyQueue();
-    if (q && q.some((t) => t.uri === next.uri)) {
+    const inQueue = (list) => list && list.some((t) => t.uri === next.uri);
+    if (inQueue(q)) {
       this.log.log('[queue] 既にキューに存在するため投入をスキップ:', next.name);
     } else {
-      await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
+      // 安全装置: 1曲の間にキューへ入れるのは本来1曲だけ。何が起きても積み上がらないようにする
+      if (this.enqueuedThisTrack >= MAX_ENQUEUE_PER_TRACK) {
+        this.log.warn('[queue] 1曲の間に投入しすぎのため、この曲が終わるまで投入を止めます:', next.name);
+        return false;
+      }
+      this.enqueuedThisTrack++;
+      try {
+        await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
+      } catch (e) {
+        // 失敗に見えても実際には入っていることがある。確かめて、本当に入っていない場合だけ失敗にする
+        if (!inQueue(await this.getSpotifyQueue())) throw e;
+        this.log.warn('[queue] 投入はエラー応答だったが、実際にはキューに入っていた:', next.name);
+      }
     }
     this.queuedTrack = next;
-    this.persist();
+    this.commitPick(next);
+    return true;
   }
 
   /**
@@ -598,6 +639,7 @@ class JamRoom {
         cur.duration_ms - this.lastProgressMs < 30000 &&
         st.progress_ms < 15000;
       const boundary = trackChanged || replayed;
+      if (boundary) this.enqueuedThisTrack = 0;
 
       // 投入した曲が始まったか。曲が変わった瞬間を取り逃しても、
       // 「投入した曲が冒頭を再生中」なら開始済みとみなす(同じ曲を続けて選んだ場合の取りこぼし対策)
@@ -613,8 +655,9 @@ class JamRoom {
         if (target) {
           this.log.log('[player] 想定外の再生を検知 → 補正:', target.name);
           this.correctionCooldownUntil = this.now() + 10000;
-          this.queuedTrack = target;
           await this.forcePlay(target);
+          if (target !== this.queuedTrack) this.commitPick(target);
+          this.queuedTrack = target;
           this.markQueuedAsPlayed();
           this.lastTrackUri = target.uri;
           this.lastProgressMs = 0;

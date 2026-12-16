@@ -127,6 +127,25 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(/有効期限/.test(res.html));
   });
 
+  console.log('Spotifyの応答');
+
+  await test('操作系API(キュー追加など)がJSONでない文字列を返してもエラーにしない', async () => {
+    const calls = [];
+    const r = newRoom({
+      fetch: async (url, opts = {}) => {
+        calls.push((opts.method || 'GET') + ' ' + url);
+        return new Response('yc2goXWrtwQ', { status: 200 });
+      },
+    });
+    r.tokens = { access_token: 'x', refresh_token: 'r', expires_at: Date.now() + 3600e3 };
+    assert.strictEqual(await r.api('/me/player/queue?uri=spotify%3Atrack%3AA', { method: 'POST' }), null);
+    assert.strictEqual(await r.api('/me/player/next', { method: 'POST' }), null);
+    assert.strictEqual(await r.api('/me/player/play', { method: 'PUT', body: '{}' }), null);
+    // 取得系(GET)で壊れた応答が来た場合は、分かりやすいエラーにする
+    await assert.rejects(r.api('/me/player'), /想定外の応答/);
+    assert.strictEqual(calls.length, 4);
+  });
+
   console.log('入力チェック');
 
   await test('Spotifyの曲以外のURIはリクエストできない', async () => {

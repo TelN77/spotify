@@ -28,6 +28,12 @@ function createFakePlayer() {
      */
     dupeQueueEvents: [],
     apiCalls: [],
+    /** Spotifyのキューに同時に溜まった曲数の最大値(1を超えたら積み上がっている) */
+    maxQueueLength: 0,
+    /** 応答の癖の再現用 */
+    textReplies: false,
+    queuePostLies: false,
+    queuePostFails: 0,
   };
 
   p.play = (uri, durationMs = 180000) => {
@@ -96,8 +102,18 @@ function installFakeFetch(player) {
 
     if (p === '/me/player/queue' && method === 'POST') {
       const uri = u.searchParams.get('uri');
+      // 本当に失敗するケース(キューに入らない)
+      if (player.queuePostFails > 0) {
+        player.queuePostFails--;
+        return json({ error: { status: 502, message: 'Bad gateway' } }, 502);
+      }
       if (player.queue.some((t) => t.uri === uri)) player.dupeQueueEvents.push(uri);
       player.queue.push({ uri });
+      player.maxQueueLength = Math.max(player.maxQueueLength, player.queue.length);
+      // 成功しているのにエラーを返すケース
+      if (player.queuePostLies) return json({ error: { status: 502, message: 'Bad gateway' } }, 502);
+      // 成功時にJSONでない文字列を返すケース(本物のSpotifyで実際に起きた)
+      if (player.textReplies) return { ok: true, status: 200, text: async () => 'yc2goXWrtwFAKE' };
       return json(null, 204);
     }
 
@@ -106,6 +122,7 @@ function installFakeFetch(player) {
         const next = player.queue.shift();
         player.play(next.uri, next.duration_ms || 180000);
       }
+      if (player.textReplies) return { ok: true, status: 200, text: async () => 'yc2goXWrtwFAKE' };
       return json(null, 204);
     }
 
@@ -360,6 +377,76 @@ function assertNoDuplicateQueueing(player) {
       ['spotify:track:P1', 'spotify:track:P2'],
       'プレイリストが順に流れていない: ' + played.join(', ')
     );
+  });
+
+  const threeTracks = () => ({
+    id: 'pl',
+    name: 'Fallback',
+    image: null,
+    tracks: ['P1', 'P2', 'P3', 'P4', 'P5'].map((n) => ({
+      uri: 'spotify:track:' + n, name: n, artists: '', image: null, durationMs: 180000,
+    })),
+    pointer: 0,
+  });
+  const playedAfterStart = (player) =>
+    player.playLog.filter((u) => u !== 'spotify:track:start').map((u) => u.split(':').pop());
+
+  console.log('Spotifyの応答の癖への耐性');
+
+  await test('成功時に文字列が返ってきても、1曲の間にキューへ入るのは1曲だけ', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.textReplies = true;
+    player.play('spotify:track:start');
+    _state.setFallback(threeTracks());
+    _state.addPending(req('A1', 'taro', 'c1'));
+
+    await simulate(player, { seconds: 60 * 10 });
+
+    assert.strictEqual(player.maxQueueLength, 1, 'キューに曲が積み上がった: 最大' + player.maxQueueLength + '曲');
+    assert.deepStrictEqual(playedAfterStart(player).slice(0, 3), ['A1', 'P1', 'P2']);
+    assert.strictEqual(room.pollErr, null, 'エラー表示が出ている: ' + room.pollErr);
+  });
+
+  await test('投入がエラー応答でも実際は入っていた場合、重ねて投入しない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.queuePostLies = true;
+    player.play('spotify:track:start');
+    _state.setFallback(threeTracks());
+
+    await simulate(player, { seconds: 60 * 10 });
+
+    assert.strictEqual(player.maxQueueLength, 1, 'キューに曲が積み上がった: 最大' + player.maxQueueLength + '曲');
+    assertNoDuplicateQueueing(player);
+    assert.deepStrictEqual(playedAfterStart(player).slice(0, 3), ['P1', 'P2', 'P3'], 'プレイリストの曲が飛ばされた');
+  });
+
+  await test('投入が本当に失敗した場合は、プレイリストの曲を飛ばさずにやり直す', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.queuePostFails = 1; // 最初の1回だけ失敗
+    player.play('spotify:track:start');
+    _state.setFallback(threeTracks());
+
+    await simulate(player, { seconds: 60 * 7 });
+
+    assert.strictEqual(player.maxQueueLength, 1);
+    assert.deepStrictEqual(playedAfterStart(player).slice(0, 2), ['P1', 'P2'], 'プレイリストの曲が飛ばされた');
+  });
+
+  await test('安全装置: どんな状況でも1曲の間に3曲以上はキューに入れない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    _state.setFallback(threeTracks());
+    // 投入したはずの曲を毎回忘れてしまう異常事態を作る
+    for (let i = 0; i < 10; i++) {
+      room.queuedTrack = null;
+      room.fallback.pointer = i % 5;
+      await pollTick();
+    }
+    assert.ok(player.queue.length <= 2, '安全装置が効いていない: ' + player.queue.length + '曲');
   });
 
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);

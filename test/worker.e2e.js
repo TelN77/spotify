@@ -101,12 +101,15 @@ const fake = http.createServer((req, res) => {
       const uri = url.searchParams.get('uri');
       if (player.queue.includes(uri)) player.dupeQueueEvents.push(uri);
       player.queue.push(uri);
-      return send(204);
+      // 本物のSpotifyは成功時にJSONでない文字列を返すことがあるので、それを真似る
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end('yc2goXWrtwFAKE');
     }
     if (p === '/v1/me/player/next') {
       const next = player.queue.shift();
       if (next) playTrack(next);
-      return send(204);
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end('yc2goXWrtwFAKE');
     }
     if (p === '/v1/me/player/play') {
       const j = JSON.parse(body || '{}');
@@ -346,6 +349,11 @@ async function main() {
 
     await step('同じ曲を二重にキューへ入れていない', async () => {
       assert.deepStrictEqual(player.dupeQueueEvents, []);
+    });
+
+    await step('Spotifyの応答が原因のエラーが画面に出ていない', async () => {
+      const s = await (await api('/api/state')).json();
+      assert.ok(!s.pollError, 'エラー表示: ' + s.pollError);
     });
 
     await step('Spotifyのキューには常に次の1曲だけが載っている', async () => {
