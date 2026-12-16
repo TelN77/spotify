@@ -31,6 +31,9 @@ const GUEST_SCOPES = [
 ].join(' ');
 
 const TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]{1,40}$/;
+/** ローカルファイルの曲(spotify:local:アーティスト:アルバム:曲名:秒数) */
+const LOCAL_URI_RE = /^spotify:local:[^\s]{1,600}$/;
+const PLAYLIST_URI_RE = /^spotify:playlist:[A-Za-z0-9]{1,40}$/;
 
 /** 検索結果の最大件数。2026年2月の仕様変更で上限が10件に引き下げられた */
 const SEARCH_LIMIT = 10;
@@ -43,15 +46,45 @@ const MAX_PENDING_PER_USER = 30;
 const MAX_PENDING_TOTAL = 200;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+/**
+ * 名前の重複チェックの対象期間。この間に使われていない名前は、他の端末の人が使える
+ * (前回のパーティーの名前で、今日の人が登録できなくなるのを防ぐ)
+ */
+const NAME_HOLD_MS = 12 * 3600 * 1000;
+const MAX_MEMBERS = 500;
+/**
+ * ローカルファイルの曲はSpotifyのキューに入れられないので、前の曲の残りがこれ以下になったら
+ * 「プレイリストのN曲目から再生」で直接切り替える
+ */
+const LOCAL_SWITCH_MS = 2000;
+/** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
+const LOCAL_CHECK_MS = 8000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.8';
+const APP_VERSION = '2026-12-16.9';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
 // ---------------------------------------------------------------------------
 
+const isLocalUri = (u) => typeof u === 'string' && u.startsWith('spotify:local:');
+
+/** ローカルファイルのURIは、場所によって空白が + だったり %20 だったりするので揃えて比べる */
+function normLocal(u) {
+  try {
+    return decodeURIComponent(String(u).replace(/\+/g, ' ')).toLowerCase();
+  } catch {
+    return String(u).toLowerCase();
+  }
+}
+
+/** 同じ曲のURIか(ローカルファイルは表記揺れを吸収する) */
+function sameUri(a, b) {
+  if (!a || !b) return false;
+  return a === b || (isLocalUri(a) && isLocalUri(b) && normLocal(a) === normLocal(b));
+}
+
 function trackInfo(t) {
-  return {
+  const info = {
     uri: t.uri,
     trackId: t.id,
     name: t.name,
@@ -63,6 +96,8 @@ function trackInfo(t) {
     imageLarge: t.album && t.album.images && t.album.images.length ? t.album.images[0].url : null,
     durationMs: t.duration_ms,
   };
+  if (t.is_local || isLocalUri(t.uri)) info.local = true;
+  return info;
 }
 
 /** 再帰探索で拾ってはいけない入れ子(同じ曲を重複して数えてしまう) */
@@ -72,28 +107,68 @@ const TRACK_SCAN_SKIP_KEYS = new Set(['linked_from', 'linked_track', 'restrictio
  * 応答の中からトラックらしきオブジェクトを再帰的に集める。
  * Spotifyの仕様変更でページングの形(items[].track / items[] / data[] 等)が
  * 変わっても曲を取りこぼさないよう、キー名に依存せず uri を手掛かりに探す。
+ * includeLocal のときはローカルファイルの曲(spotify:local:...)も拾う。
  */
-function collectTrackObjects(node, out = [], depth = 0) {
+function collectTrackObjects(node, out = [], depth = 0, includeLocal = false) {
   if (!node || depth > 6) return out;
   if (Array.isArray(node)) {
-    for (const n of node) collectTrackObjects(n, out, depth + 1);
+    for (const n of node) collectTrackObjects(n, out, depth + 1, includeLocal);
     return out;
   }
   if (typeof node !== 'object') return out;
-  if (typeof node.uri === 'string' && node.uri.startsWith('spotify:track:')) {
+  if (typeof node.uri === 'string' && (node.uri.startsWith('spotify:track:') || (includeLocal && isLocalUri(node.uri)))) {
     out.push(node);
     return out; // トラックの内部までは降りない
   }
   for (const key of Object.keys(node)) {
     if (TRACK_SCAN_SKIP_KEYS.has(key)) continue;
-    collectTrackObjects(node[key], out, depth + 1);
+    collectTrackObjects(node[key], out, depth + 1, includeLocal);
   }
   return out;
 }
 
-/** ページング応答からトラック配列を取り出す */
+/** ページング応答からトラック配列を取り出す(検索・お気に入り用。ローカルファイルは含まない) */
 function extractTracks(page) {
   return collectTrackObjects(page).map(trackInfo);
+}
+
+/**
+ * プレイリストのページから曲を取り出す。ローカルファイルの曲も含める。
+ * ローカルファイルはSpotifyのキューに入れられず「プレイリストのN曲目から再生」でしか流せないので、
+ * プレイリスト内の位置(pos)と、そのプレイリスト(contextUri)を付けておく。
+ */
+function extractPlaylistEntries(page, offset = 0, playlistId = null) {
+  const pager =
+    page && Array.isArray(page.items)
+      ? page
+      : page && page.tracks && Array.isArray(page.tracks.items)
+        ? page.tracks
+        : page && page.items && Array.isArray(page.items.items)
+          ? page.items
+          : null;
+  const entry = (t, pos) => {
+    const info = trackInfo(t);
+    if (info.local) {
+      info.pos = Number.isInteger(pos) ? pos : null;
+      info.contextUri = playlistId ? 'spotify:playlist:' + playlistId : null;
+    }
+    return info;
+  };
+  if (!pager) return collectTrackObjects(page, [], 0, true).map((t) => entry(t, null));
+  const base = typeof pager.offset === 'number' ? pager.offset : offset;
+  const out = [];
+  pager.items.forEach((item, i) => {
+    const found = collectTrackObjects(item, [], 0, true)[0];
+    if (found) out.push(entry(found, base + i));
+  });
+  return out;
+}
+
+/** プレイリストの曲を流せるか(再生できなかった曲・位置が分からないローカルファイルは飛ばす) */
+function isPlayableEntry(t) {
+  if (!t || t.bad) return false;
+  if (t.local) return Number.isInteger(t.pos) && !!t.contextUri;
+  return true;
 }
 
 /**
@@ -128,8 +203,22 @@ function parsePlaylistId(input) {
 }
 
 /**
+ * 交代で流すときの「誰の曲か」の区別。名前ではなくスマホ(端末)ごとに分ける。
+ * 名前だと、同じ名前の別人が1人扱いになったり、名前を変えて順番を割り込めたりするため。
+ */
+function fairKey(t) {
+  if (!t) return null;
+  return t.clientId ? 'd:' + ownerKey(t.clientId) : 'n:' + (t.addedBy || '');
+}
+
+/** 名前の重複チェック用に表記を揃える(全角/半角・大文字/小文字・前後の空白の違いは同じとみなす) */
+function normName(s) {
+  return String(s || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
  * 次に流す1曲を選ぶ。
- *  - 各ユーザーの最も古い(=並び順が先頭の)リクエストが候補
+ *  - 各ユーザー(端末)の最も古い(=並び順が先頭の)リクエストが候補
  *  - 最後に自分の曲が流れてから一番時間が経っているユーザーを優先(ラウンドロビン)
  *  - 直前と同じユーザーは、他にリクエストしている人がいる限り選ばない
  */
@@ -138,8 +227,9 @@ function pickFrom(pendingList, lastBy, lastPlayedMap) {
   const sorted = [...pendingList].sort((a, b) => a.addedAt - b.addedAt);
   const byUser = new Map();
   for (const t of sorted) {
-    if (!byUser.has(t.addedBy)) byUser.set(t.addedBy, []);
-    byUser.get(t.addedBy).push(t);
+    const k = fairKey(t);
+    if (!byUser.has(k)) byUser.set(k, []);
+    byUser.get(k).push(t);
   }
   const users = [...byUser.keys()].sort((a, b) => {
     const la = lastPlayedMap[a] || 0;
@@ -173,7 +263,7 @@ function ownerKey(id) {
  */
 function isSameTrack(obj, uri) {
   if (!obj || !uri) return false;
-  return obj.uri === uri || !!(obj.linked_from && obj.linked_from.uri === uri);
+  return sameUri(obj.uri, uri) || !!(obj.linked_from && obj.linked_from.uri === uri);
 }
 
 /** 画面に配る形にする(秘密のIDを取り除き、印に置き換える) */
@@ -238,17 +328,20 @@ class JamRoom {
     this.onPersist = opts.onPersist || (() => {});
     this.schedulePoll = opts.schedulePoll || (() => {});
     this.now = opts.now || (() => Date.now());
+    /** ローカルファイルへ切り替えてから、流れ始めたかを確かめるまで待つ時間(テストでは0) */
+    this.localVerifyDelayMs = opts.localVerifyDelayMs ?? 1200;
 
     // ---- 保存対象の状態 ----
     this.tokens = null; // ホスト: { access_token, refresh_token, expires_at }
     this.guests = {}; // ゲストのSpotify連携 clientId → { access_token, ..., name, id }
     this.pending = []; // リクエスト待ちの曲
     this.queuedTrack = null; // Spotifyのキューに投入済みで、まだ再生が始まっていない曲
-    this.lastPlayedBy = null; // 直近に再生された曲の追加者(プレイリスト曲は null)
-    this.userLastPlayedAt = {}; // ユーザーごとの最終再生時刻(ラウンドロビン用)
+    this.lastPlayedBy = null; // 直近に再生された曲の追加者の区別(fairKey。プレイリスト曲は null)
+    this.userLastPlayedAt = {}; // 追加者(端末)ごとの最終再生時刻(ラウンドロビン用)
     this.history = []; // 再生履歴(新しい順、最大30)
     this.fallback = null; // { id, name, image, tracks, pointer }
     this.oauthStates = {}; // state → { role, clientId, redirectUri, ts }
+    this.members = {}; // 名前の登録 ownerKey(端末) → { name, at }(同じ名前を別の人が使えないように)
 
     // ---- 保存しない状態 ----
     this.hostProfile = null;
@@ -265,6 +358,8 @@ class JamRoom {
     this.enqueueFail = null;
     /** 画面に一時的に出すお知らせ { text, at } */
     this.notice = null;
+    /** ローカルファイルの曲へ切り替えた直後の確認待ち { id, uri, name, prevUri, at } */
+    this.localCheck = null;
     this.authError = null;
     this.lastTrackUri = null;
     this.lastProgressMs = null;
@@ -312,6 +407,7 @@ class JamRoom {
         history: this.history,
       },
       oauthStates: this.oauthStates,
+      members: this.members,
     };
   }
 
@@ -339,6 +435,7 @@ class JamRoom {
     this.userLastPlayedAt = q.userLastPlayedAt || {};
     this.history = Array.isArray(q.history) ? q.history : [];
     this.oauthStates = snap.oauthStates || {};
+    this.members = snap.members && typeof snap.members === 'object' ? snap.members : {};
   }
 
   pruneOauthStates() {
@@ -463,7 +560,7 @@ class JamRoom {
     for (const pathname of attempts) {
       try {
         const page = await this.apiWith(token, pathname);
-        if (extractTracks(page).length > 0 || (page && Array.isArray(page.items) && page.items.length === 0)) {
+        if (extractPlaylistEntries(page).length > 0 || (page && Array.isArray(page.items) && page.items.length === 0)) {
           return page;
         }
         this.log.warn(
@@ -495,13 +592,14 @@ class JamRoom {
     let offset = 0;
     while (tracks.length < this.maxPlaylistTracks) {
       const page = await this.fetchPlaylistPage(this.tokens, id, offset);
-      const got = extractTracks(page);
+      const got = extractPlaylistEntries(page, offset, id);
       tracks.push(...got);
       const items = (page && page.items) || [];
       if (!page || !page.next || got.length === 0) break;
       offset += items.length || got.length;
     }
     if (!tracks.length) throw new Error('このプレイリストから曲を取得できませんでした');
+    if (!tracks.some(isPlayableEntry)) throw new Error('このプレイリストには流せる曲がありません');
     this.fallback = {
       id,
       name: meta.name,
@@ -558,6 +656,7 @@ class JamRoom {
     const fb = this.fallback;
     if (fb && fb.tracks.length) {
       const index = this.nextPlaylistIndex();
+      if (index < 0) return null;
       return {
         id: 'pl-' + crypto.randomUUID(),
         ...fb.tracks[index],
@@ -572,16 +671,25 @@ class JamRoom {
   }
 
   /**
-   * 次に流すプレイリストの曲の位置。
-   * いま流れている曲と同じ曲は飛ばす(ホストがSpotifyで同じプレイリストを流し始めた場合に、
-   * 再生中の曲をもう一度キューに入れて2回続けて流してしまわないように)。
+   * 次に流すプレイリストの曲の位置(流せる曲が無ければ -1)。
+   *  - 再生できなかった曲・位置が分からないローカルファイルは飛ばす
+   *  - いま流れている曲と同じ曲は飛ばす(ホストがSpotifyで同じプレイリストを流し始めた場合に、
+   *    再生中の曲をもう一度キューに入れて2回続けて流してしまわないように)
    */
-  nextPlaylistIndex() {
-    const fb = this.fallback;
-    const len = fb.tracks.length;
-    let index = fb.pointer % len;
-    if (len > 1 && fb.tracks[index].uri === this.lastTrackUri) index = (index + 1) % len;
-    return index;
+  nextPlaylistIndex(from = this.fallback.pointer, skipUri = this.lastTrackUri) {
+    const tracks = this.fallback.tracks;
+    const len = tracks.length;
+    let first = -1;
+    for (let k = 0; k < len; k++) {
+      const i = (((from + k) % len) + len) % len;
+      if (!isPlayableEntry(tracks[i])) continue;
+      if (first < 0) {
+        first = i;
+        if (skipUri && sameUri(tracks[i].uri, skipUri)) continue;
+      }
+      return i;
+    }
+    return first;
   }
 
   /**
@@ -591,7 +699,7 @@ class JamRoom {
   followHostInPlaylist(uri) {
     const fb = this.fallback;
     if (!fb || !fb.tracks.length) return;
-    const idx = fb.tracks.findIndex((t) => t.uri === uri);
+    const idx = fb.tracks.findIndex((t) => sameUri(t.uri, uri));
     if (idx < 0) return;
     const pointer = (idx + 1) % fb.tracks.length;
     if (pointer === fb.pointer) return;
@@ -620,24 +728,29 @@ class JamRoom {
     }
     const list = this.pending.filter((t) => !(qt && t.id === qt.id)).map((t) => ({ ...t }));
     const lastMap = { ...this.userLastPlayedAt };
-    let lastBy = qt ? qt.addedBy : this.lastPlayedBy;
-    if (qt && qt.addedBy) lastMap[qt.addedBy] = this.now();
+    const qtKey = qt && qt.source === 'request' ? fairKey(qt) : null;
+    let lastBy = qt ? qtKey : this.lastPlayedBy;
+    if (qtKey) lastMap[qtKey] = this.now();
     let clock = this.now();
     const fb = this.fallback;
     let plPointer = fb && fb.tracks.length && !qt ? this.nextPlaylistIndex() : fb ? fb.pointer : 0;
     while (out.length < count) {
       const req = pickFrom(list, lastBy, lastMap);
+      const plIndex =
+        !req && fb && fb.tracks.length && plShown < FALLBACK_PREVIEW_COUNT && plPointer >= 0
+          ? this.nextPlaylistIndex(plPointer, null)
+          : -1;
       if (req) {
         out.push({ ...req, source: 'request' });
         list.splice(list.indexOf(req), 1);
-        lastMap[req.addedBy] = ++clock;
-        lastBy = req.addedBy;
-      } else if (fb && fb.tracks.length && plShown < FALLBACK_PREVIEW_COUNT) {
+        lastBy = fairKey(req);
+        lastMap[lastBy] = ++clock;
+      } else if (plIndex >= 0) {
         // リクエストが尽きた後に流れるプレイリストの曲を、先の分までまとめて見せる
-        const t = fb.tracks[plPointer % fb.tracks.length];
-        plPointer++;
+        const t = fb.tracks[plIndex];
+        plPointer = plIndex + 1;
         plShown++;
-        out.push({ id: 'preview-pl-' + plPointer, ...t, addedBy: null, source: 'playlist' });
+        out.push({ id: 'preview-pl-' + plShown, ...t, addedBy: null, source: 'playlist' });
         lastBy = null;
       } else {
         break;
@@ -662,6 +775,14 @@ class JamRoom {
   }
 
   async enqueueToSpotify(next) {
+    if (next.local) {
+      // ローカルファイルの曲はSpotifyのキューに入れられない(APIが受け付けない)。
+      // 「次に流す曲」として押さえておき、前の曲の終わり際に直接切り替える(pollTickInner)
+      this.enqueueFail = null;
+      this.queuedTrack = next;
+      this.commitPick(next);
+      return true;
+    }
     // すでに同じ曲がSpotifyのキューに入っていれば投入しない(二重投入=同じ曲の連続再生を防ぐ)
     // Spotifyのキュー一覧には、自分で入れた曲のあとに「再生中のプレイリストやアルバムの続き」も並び、
     // 件数合わせで同じ曲が繰り返されることもある。なので「先頭にある = 次に流れる」場合だけ投入済みとみなす
@@ -713,17 +834,29 @@ class JamRoom {
   }
 
   /** その曲自体がSpotifyに受け付けられない種類のエラーか(端末がない・Premiumでない等は除く) */
-  isTrackRejected(e) {
-    return (e.status === 400 || e.status === 404) && !/device|premium/i.test(String(e.message));
+  isTrackRejected(e, track = null) {
+    const codes = track && track.local ? [400, 403, 404] : [400, 404];
+    return codes.includes(e.status) && !/device|premium/i.test(String(e.message));
   }
 
   /** 再生できない曲を飛ばす(リクエストなら取り下げ、プレイリストなら次の曲へ) */
   dropUnplayable(item) {
-    if (item.source === 'request') this.pending = this.pending.filter((t) => t.id !== item.id);
-    else this.commitPick(item);
+    if (item.source === 'request') {
+      this.pending = this.pending.filter((t) => t.id !== item.id);
+    } else {
+      this.commitPick(item);
+      // 次の周回でまた同じ曲に引っかからないよう、印を付けて以後は飛ばす(プレイリストを選び直すと戻る)
+      const t = this.fallback && this.fallback.tracks[item.playlistIndex];
+      if (t && sameUri(t.uri, item.uri)) t.bad = true;
+    }
     if (this.queuedTrack && this.queuedTrack.id === item.id) this.queuedTrack = null;
     this.enqueueFail = null;
-    this.notice = { text: `「${item.name}」はSpotifyで再生できない曲だったため飛ばしました`, at: this.now() };
+    this.notice = {
+      text: item.local
+        ? `「${item.name}」はローカルファイルで、プレイリストの中に見つからないか流せなかったため飛ばしました`
+        : `「${item.name}」はSpotifyで再生できない曲だったため飛ばしました`,
+      at: this.now(),
+    };
     this.log.warn('[queue] 再生できない曲を飛ばしました:', item.name);
     this.persist();
     this.onChange();
@@ -735,6 +868,7 @@ class JamRoom {
    * 居ない場合はURI指定で直接再生する。
    */
   async forcePlay(track) {
+    if (track.local) return this.playLocal(track);
     const q = await this.getSpotifyQueue();
     if (q && q.length && isSameTrack(q[0], track.uri)) {
       await this.api('/me/player/next', { method: 'POST' });
@@ -747,12 +881,121 @@ class JamRoom {
     }
   }
 
+  /**
+   * ローカルファイルの曲を流す。キューにもURI指定の再生にも使えないので、
+   * その曲が入っているプレイリストを「N曲目から再生」する。
+   * ファイルは再生中の端末(ホストのPC・スマホ)に入っている必要がある。
+   */
+  async playLocal(track) {
+    const pos = await this.locateLocal(track);
+    await this.api('/me/player/play', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context_uri: track.contextUri, offset: { position: pos } }),
+    });
+  }
+
+  /** プレイリストが編集されて位置がずれていないか確かめ、ずれていれば探し直す */
+  async locateLocal(track) {
+    const notFound = () =>
+      Object.assign(new Error(`ローカルファイル「${track.name}」がプレイリストの中に見つかりません`), { status: 404 });
+    if (!PLAYLIST_URI_RE.test(String(track.contextUri || ''))) throw notFound();
+    const id = track.contextUri.split(':')[2];
+    const find = (entries) => entries.find((e) => sameUri(e.uri, track.uri) && Number.isInteger(e.pos));
+    if (Number.isInteger(track.pos)) {
+      try {
+        const hit = find(extractPlaylistEntries(await this.fetchPlaylistPage(this.tokens, id, track.pos, 1), track.pos, id));
+        if (hit && hit.pos === track.pos) return track.pos;
+      } catch (e) {
+        if (e.status === 429) throw e;
+      }
+    }
+    for (let offset = 0; offset < this.maxPlaylistTracks; ) {
+      const page = await this.fetchPlaylistPage(this.tokens, id, offset);
+      const entries = extractPlaylistEntries(page, offset, id);
+      const hit = find(entries);
+      if (hit) {
+        this.log.log(`[local] プレイリスト内の位置が変わっていたため探し直しました: ${track.pos} → ${hit.pos}`);
+        track.pos = hit.pos;
+        const fb = this.fallback;
+        if (fb) for (const t of fb.tracks) if (sameUri(t.uri, track.uri) && t.contextUri === track.contextUri) t.pos = hit.pos;
+        return hit.pos;
+      }
+      const items = (page && page.items) || [];
+      if (!page || !page.next || !entries.length) break;
+      offset += items.length || entries.length;
+    }
+    throw notFound();
+  }
+
+  /**
+   * 決めておいた曲を今すぐ流す(想定外の曲が流れたときの補正・ローカルファイルへの切り替え共通)。
+   * 流せない曲だった場合は飛ばして false を返す。
+   */
+  async playNow(target, prevUri) {
+    if (this.sendingId === target.id) return false; // 同じ曲を別の処理が送っている最中
+    this.sendingId = target.id;
+    try {
+      await this.forcePlay(target);
+    } catch (e) {
+      if (!this.isTrackRejected(e, target)) throw e;
+      this.dropUnplayable(target);
+      return false;
+    } finally {
+      this.sendingId = null;
+    }
+    if (!(this.history[0] && this.history[0].id === target.id)) {
+      if (target !== this.queuedTrack) this.commitPick(target);
+      this.queuedTrack = target;
+      this.markQueuedAsPlayed();
+    }
+    // ローカルファイルは、端末にファイルが無いと流れない。本当に流れ始めたかを確かめる
+    // (すぐ確かめられなければ、次の確認で判断する)
+    this.localCheck = target.local
+      ? { id: target.id, uri: target.uri, name: target.name, prevUri: prevUri || null, at: this.now() }
+      : null;
+    if (target.local && (await this.localStartedNow(target))) this.localCheck = null;
+    this.lastTrackUri = target.uri;
+    this.lastProgressMs = 0;
+    this.enqueuedThisTrack = 0;
+    this.schedulePoll(1500);
+    this.onChange();
+    return true;
+  }
+
+  /** 切り替えた直後に、ローカルファイルが流れ始めたかを一度だけ確かめる */
+  async localStartedNow(target) {
+    if (this.localVerifyDelayMs > 0) await new Promise((r) => setTimeout(r, this.localVerifyDelayMs));
+    try {
+      const st = await this.api('/me/player?additional_types=track');
+      return !!(st && st.item && isSameTrack(st.item, target.uri) && (st.is_playing || st.progress_ms > 0));
+    } catch {
+      return false; // 確かめられなければ次の確認に任せる
+    }
+  }
+
+  /** ローカルファイルが流れなかった(再生中の端末にファイルが無い)。以後は飛ばす */
+  markLocalUnplayable(lc, device) {
+    const fb = this.fallback;
+    if (fb) for (const t of fb.tracks) if (sameUri(t.uri, lc.uri)) t.bad = true;
+    this.history = this.history.filter((h) => h.id !== lc.id);
+    const where = device && device.name ? `（${device.name}）` : '';
+    this.notice = {
+      text: `「${lc.name}」はローカルファイルのため、再生中の端末${where}にファイルが無いと流せません。飛ばしました`,
+      at: this.now(),
+    };
+    this.log.warn('[local] ローカルファイルが流れなかったため飛ばします:', lc.name);
+    this.persist();
+  }
+
   markQueuedAsPlayed() {
     const qt = this.queuedTrack;
     if (!qt) return;
     if (qt.source === 'request') {
-      this.lastPlayedBy = qt.addedBy;
-      this.userLastPlayedAt[qt.addedBy] = this.now();
+      const k = fairKey(qt);
+      this.lastPlayedBy = k;
+      this.userLastPlayedAt[k] = this.now();
+      this.pruneLastPlayed();
       this.pending = this.pending.filter((t) => t.id !== qt.id);
     } else {
       this.lastPlayedBy = null;
@@ -761,6 +1004,16 @@ class JamRoom {
     this.history = this.history.slice(0, 30);
     this.queuedTrack = null;
     this.persist();
+  }
+
+  /** 交代の記録が増え続けないよう、古いものから捨てる */
+  pruneLastPlayed() {
+    const keys = Object.keys(this.userLastPlayedAt);
+    if (keys.length <= 300) return;
+    keys
+      .sort((a, b) => this.userLastPlayedAt[a] - this.userLastPlayedAt[b])
+      .slice(0, keys.length - 300)
+      .forEach((k) => delete this.userLastPlayedAt[k]);
   }
 
   async pollTickInner() {
@@ -788,14 +1041,41 @@ class JamRoom {
         }
       }
 
-      const trackChanged = this.lastTrackUri !== null && this.lastTrackUri !== cur.uri;
+      // ローカルファイルへ切り替えた直後: 本当に流れ始めたかを確かめる
+      let localFailed = false;
+      let localStuck = false;
+      const lc = this.localCheck;
+      if (lc) {
+        const onLocal = isSameTrack(cur, lc.uri);
+        const age = this.now() - lc.at;
+        if (onLocal && (st.is_playing || st.progress_ms > 0)) {
+          this.localCheck = null; // 無事に流れ始めた
+        } else if (age < 3000 || ((onLocal || sameUri(cur.uri, lc.prevUri)) && age < LOCAL_CHECK_MS)) {
+          // 端末の切り替えが終わっていないだけかもしれない。少し待ってからもう一度見る
+          this.schedulePoll(1500);
+          this.onChange();
+          return;
+        } else {
+          // 別の曲が流れている / 止まったまま → 再生中の端末にファイルが無い
+          this.localCheck = null;
+          localFailed = true;
+          localStuck = onLocal || !st.is_playing;
+          this.markLocalUnplayable(lc, st.device);
+        }
+      }
+
+      const trackChanged = this.lastTrackUri !== null && !sameUri(this.lastTrackUri, cur.uri);
       // 同じ曲が頭から再生し直されたことの検知:
-      // 前回は終盤(残り30秒以内)だったのに今回は冒頭15秒以内に戻っている
+      // 前回は終盤(残り30秒以内)だったのに今回は冒頭15秒以内に戻っている。
+      // 短い曲(ローカルファイルのジングル等)では「終盤」と「冒頭」が重なって誤検知し、
+      // 曲の途中で次の曲に切り替えてしまうので、再生位置が実際に巻き戻ったことも条件にする
+      const half = (cur.duration_ms || 0) / 2;
       const replayed =
         !trackChanged &&
         this.lastProgressMs !== null &&
-        cur.duration_ms - this.lastProgressMs < 30000 &&
-        st.progress_ms < 15000;
+        st.progress_ms + 2000 < this.lastProgressMs &&
+        cur.duration_ms - this.lastProgressMs < Math.min(30000, half) &&
+        st.progress_ms < Math.min(15000, half);
       const boundary = trackChanged || replayed;
       if (boundary) this.enqueuedThisTrack = 0;
 
@@ -806,31 +1086,15 @@ class JamRoom {
 
       if (queuedStarted) {
         this.markQueuedAsPlayed();
-      } else if (boundary && this.now() > this.correctionCooldownUntil) {
+      } else if ((boundary && this.now() > this.correctionCooldownUntil) || localFailed) {
         // 想定外の曲、または同じ曲の再再生。流すべき曲が分かっている場合だけ補正する
+        // (ローカルファイルが流れず止まってしまった場合も、次の曲で再開する)
         let target = this.queuedTrack;
-        if (!target && (this.pending.length || replayed)) target = this.pickNext();
+        if (!target && (this.pending.length || replayed || localStuck)) target = this.pickNext();
         if (target) {
           this.log.log('[player] 想定外の再生を検知 → 補正:', target.name);
           this.correctionCooldownUntil = this.now() + 10000;
-          this.sendingId = target.id;
-          try {
-            await this.forcePlay(target);
-          } catch (e) {
-            if (!this.isTrackRejected(e)) throw e;
-            this.dropUnplayable(target);
-            this.onChange();
-            return;
-          } finally {
-            this.sendingId = null;
-          }
-          if (target !== this.queuedTrack) this.commitPick(target);
-          this.queuedTrack = target;
-          this.markQueuedAsPlayed();
-          this.lastTrackUri = target.uri;
-          this.lastProgressMs = 0;
-          this.schedulePoll(1500);
-          this.onChange();
+          await this.playNow(target, cur.uri);
           return;
         }
         // 流すべき曲が無い場合はホストの手動選曲を尊重し、この曲の終わりから自動運転に戻る
@@ -844,11 +1108,29 @@ class JamRoom {
       // 常に次の1曲をSpotifyのキューに載せておく。
       // 曲の終わり際に投入する方式だと、それより前にスキップを押したとき
       // 次の曲が用意されておらず交通整理から外れてしまうため。
-      if (st.is_playing && !this.queuedTrack) {
+      // 一時停止中も載せておく(一時停止中にスキップされても、意図した曲に進むように)
+      if (!this.queuedTrack) {
         const next = this.pickNext();
         if (next) await this.enqueueToSpotify(next);
       }
 
+      // 次がローカルファイルの曲なら(キューに入れられないので)、今の曲の終わり際に直接切り替える
+      const nextUp = this.queuedTrack;
+      if (nextUp && nextUp.local) {
+        const remaining = (cur.duration_ms || 0) - (st.progress_ms || 0);
+        // 次に流す曲がSpotifyのキューに無いため、曲が終わると再生が止まってしまうことがある。その場合も続きを流す
+        const endedAndStopped = !st.is_playing && st.progress_ms > 0 && remaining <= 1000;
+        if ((st.is_playing && remaining <= LOCAL_SWITCH_MS) || endedAndStopped) {
+          this.log.log('[local] ローカルファイルの曲に切り替えます:', nextUp.name);
+          await this.playNow(nextUp, cur.uri);
+          return;
+        }
+        // 通常の間隔の確認では終わり際を逃すので、その時刻にもう一度確認を入れる
+        if (st.is_playing && remaining < 10000) this.schedulePoll(Math.max(300, remaining - LOCAL_SWITCH_MS + 800));
+      }
+
+      const h0 = this.history[0];
+      const byReq = h0 && isSameTrack(cur, h0.uri) && h0.addedBy ? h0 : null;
       this.playback = {
         active: true,
         isPlaying: st.is_playing,
@@ -856,7 +1138,8 @@ class JamRoom {
         device: st.device ? st.device.name : null,
         fetchedAt: this.now(),
         track: trackInfo(cur),
-        addedBy: (this.history[0] && this.history[0].uri === cur.uri && this.history[0].addedBy) || null,
+        addedBy: byReq ? byReq.addedBy : null,
+        owner: byReq && byReq.clientId ? ownerKey(byReq.clientId) : null,
       };
       this.onChange();
     } catch (e) {
@@ -906,12 +1189,19 @@ class JamRoom {
       pollError: this.pollErr,
       playback: this.playback,
       queuedTrack: publicItem(qt),
-      lastPlayedBy: this.lastPlayedBy,
       pending: this.pending.map((t) => ({ ...publicItem(t), queued: !!(qt && qt.id === t.id) })),
       preview: this.computePreview(10).map(publicItem),
       history: this.history.slice(0, 10).map(publicItem),
       fallback: fb
-        ? { id: fb.id, name: fb.name, image: fb.image, count: fb.tracks.length, pointer: fb.pointer }
+        ? {
+            id: fb.id,
+            name: fb.name,
+            image: fb.image,
+            count: fb.tracks.length,
+            pointer: fb.pointer,
+            localCount: fb.tracks.filter((t) => t.local).length,
+            skippedCount: fb.tracks.filter((t) => !isPlayableEntry(t)).length,
+          }
         : null,
     };
   }
@@ -951,6 +1241,7 @@ class JamRoom {
       if (path === '/api/state' && method === 'GET') return json(this.stateJson());
       if (path === '/api/search' && method === 'GET') return await this.search(query);
       if (path === '/api/me' && method === 'GET') return this.guestStatus(query);
+      if (path === '/api/name' && method === 'POST') return this.setName(body);
       if (path === '/api/me/disconnect' && method === 'POST') return this.guestDisconnect(body);
       if (path === '/api/my/liked' && method === 'GET') return await this.guestLiked(query);
       if (path === '/api/my/playlists' && method === 'GET') return await this.guestPlaylists(query);
@@ -1161,19 +1452,89 @@ class JamRoom {
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
     const id = String(query.id || '');
     const offset = Number(query.offset || 0);
+    if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return json({ error: 'プレイリストIDが不正です' }, 400);
     const page = await this.fetchPlaylistPage(g, id, offset);
+    if (this.tokens && !this.hostProfile) await this.warmUp();
     return json({
-      tracks: extractTracks(page),
+      tracks: extractPlaylistEntries(page, offset, id),
+      // ローカルファイルの曲はホストの端末にしか無いので、ホスト本人のプレイリストからだけ追加できる
+      localAllowed: this.isHostAccount(g),
       nextOffset: page && page.next ? offset + ((page.items || []).length || 50) : null,
     });
+  }
+
+  /** このゲスト連携が、音楽を流しているホストと同じSpotifyアカウントか */
+  isHostAccount(g) {
+    return !!(g && g.id && this.hostProfile && this.hostProfile.id && g.id === this.hostProfile.id);
+  }
+
+  // ---- 名前(同じ名前を別の人が使えないようにする) ----
+
+  /** その名前を、別の端末の人が最近使っているか */
+  nameTaken(name, cid) {
+    const n = normName(name);
+    const mine = ownerKey(cid);
+    const now = this.now();
+    for (const [key, m] of Object.entries(this.members)) {
+      if (key !== mine && m && normName(m.name) === n && now - m.at < NAME_HOLD_MS) return true;
+    }
+    return this.pending.some((t) => t.clientId && t.clientId !== cid && normName(t.addedBy) === n);
+  }
+
+  /**
+   * 名前を登録する。別の人が使っている名前ならエラー。
+   * 名前を変えたら、まだ流れていない自分のリクエストの表示名も変える。
+   */
+  claimName(rawName, cid) {
+    const name = String(rawName || '').trim().slice(0, 40);
+    if (!name) return { error: '名前を入れてください', status: 400 };
+    if (this.nameTaken(name, cid)) {
+      return { error: `「${name}」は他の人が使っています。別の名前にしてください`, status: 409 };
+    }
+    const key = ownerKey(cid);
+    const prev = this.members[key];
+    this.members[key] = { name, at: this.now() };
+    if (!prev || prev.name !== name) {
+      for (const t of this.pending) if (t.clientId === cid) t.addedBy = name;
+      if (this.queuedTrack && this.queuedTrack.clientId === cid) this.queuedTrack.addedBy = name;
+      this.pruneMembers();
+      this.persist();
+      this.onChange();
+    } else if (this.now() - prev.at > 60 * 1000) {
+      this.persist(); // 最終利用時刻の更新(毎回は保存しない)
+    }
+    return { name };
+  }
+
+  pruneMembers() {
+    const now = this.now();
+    const active = new Set(this.pending.map((t) => t.clientId && ownerKey(t.clientId)));
+    for (const [key, m] of Object.entries(this.members)) {
+      if (!active.has(key) && (!m || now - m.at > NAME_HOLD_MS * 2)) delete this.members[key];
+    }
+    const keys = Object.keys(this.members);
+    if (keys.length > MAX_MEMBERS) {
+      keys
+        .sort((a, b) => this.members[a].at - this.members[b].at)
+        .slice(0, keys.length - MAX_MEMBERS)
+        .forEach((k) => delete this.members[k]);
+    }
+  }
+
+  setName(body) {
+    if (!body.clientId) return json({ error: 'clientId がありません' }, 400);
+    const r = this.claimName(body.name, String(body.clientId).slice(0, 100));
+    if (r.error) return json({ error: r.error, nameTaken: r.status === 409 }, r.status);
+    return json({ ok: true, name: r.name });
   }
 
   // ---- リクエストキュー操作 ----
 
   addRequest(body) {
     const { uri, name, artists, image, durationMs, user, clientId } = body;
-    if (!uri || !user || !clientId) return json({ error: 'uri / user / clientId は必須です' }, 400);
-    if (!TRACK_URI_RE.test(String(uri))) return json({ error: '曲のURIが不正です' }, 400);
+    if (!uri || !clientId) return json({ error: 'uri / user / clientId は必須です' }, 400);
+    const isLocal = LOCAL_URI_RE.test(String(uri));
+    if (!TRACK_URI_RE.test(String(uri)) && !isLocal) return json({ error: '曲のURIが不正です' }, 400);
     const cid = String(clientId).slice(0, 100);
     if (this.pending.length >= MAX_PENDING_TOTAL) {
       return json({ error: `リクエストが${MAX_PENDING_TOTAL}曲たまっています。流れるまで少し待ってください` }, 429);
@@ -1181,18 +1542,34 @@ class JamRoom {
     if (this.pending.filter((t) => t.clientId === cid).length >= MAX_PENDING_PER_USER) {
       return json({ error: `1人がリクエストできるのは${MAX_PENDING_PER_USER}曲までです` }, 429);
     }
+    let local = null;
+    if (isLocal) {
+      // ローカルファイルは、音楽を流している端末(ホストのPC・スマホ)にしか無い。
+      // ホスト本人が、自分のプレイリストに入れたものだけ受け付ける
+      if (!this.isHostAccount(this.guests[cid])) {
+        return json({ error: 'ローカルファイルの曲は、ホスト本人が自分のプレイリストから追加したときだけ流せます' }, 403);
+      }
+      const pos = Number(body.pos);
+      if (!PLAYLIST_URI_RE.test(String(body.contextUri || '')) || !Number.isInteger(pos) || pos < 0 || pos > 100000) {
+        return json({ error: 'ローカルファイルの曲の情報が足りません。プレイリストから選び直してください' }, 400);
+      }
+      local = { local: true, pos, contextUri: String(body.contextUri) };
+    }
+    const who = this.claimName(user, cid);
+    if (who.error) return json({ error: who.error, needName: true }, who.status);
     const ms = Number(durationMs);
     const item = {
       id: crypto.randomUUID(),
       uri: String(uri),
-      trackId: String(uri).split(':')[2],
+      trackId: isLocal ? null : String(uri).split(':')[2],
       name: String(name || uri).slice(0, 200),
       artists: String(artists || '').slice(0, 200),
       image: image ? safeImageUrl(image) : null,
       durationMs: Number.isFinite(ms) && ms > 0 && ms < 24 * 3600e3 ? Math.round(ms) : null,
-      addedBy: String(user).trim().slice(0, 40) || '名無し',
+      addedBy: who.name,
       clientId: cid,
       addedAt: this.now(),
+      ...(local || {}),
     };
     this.pending.push(item);
     this.persist();
@@ -1277,7 +1654,13 @@ class JamRoom {
       const next = this.pickNext();
       if (next) await this.enqueueToSpotify(next);
     }
-    await this.api('/me/player/next', { method: 'POST' });
+    const qt = this.queuedTrack;
+    if (qt && qt.local) {
+      // ローカルファイルの曲はキューに入っていないので、「次へ」ではなく直接切り替える
+      await this.playNow(qt, this.lastTrackUri);
+    } else {
+      await this.api('/me/player/next', { method: 'POST' });
+    }
     this.schedulePoll(800);
     return json({ ok: true });
   }
@@ -1295,7 +1678,14 @@ class JamRoom {
     ]) {
       try {
         const r = await this.api(pathname);
-        results[pathname] = { ok: true, topLevelKeys: Object.keys(r || {}), tracksFound: extractTracks(r).length, sample: r };
+        const entries = extractPlaylistEntries(r);
+        results[pathname] = {
+          ok: true,
+          topLevelKeys: Object.keys(r || {}),
+          tracksFound: entries.length,
+          localFiles: entries.filter((t) => t.local).length,
+          sample: r,
+        };
       } catch (e) {
         results[pathname] = { ok: false, error: String(e.message || e) };
       }
@@ -1311,8 +1701,12 @@ module.exports = {
   publicItem,
   safeImageUrl,
   pickFrom,
+  fairKey,
+  normName,
+  sameUri,
   trackInfo,
   extractTracks,
+  extractPlaylistEntries,
   ownPlaylistsOnly,
   playlistTrackCount,
   parsePlaylistId,

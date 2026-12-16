@@ -9,6 +9,8 @@
 
 const assert = require('assert');
 
+const isLocalUri = (uri) => String(uri).startsWith('spotify:local:');
+
 // ---------------------------------------------------------------------------
 // 偽のSpotifyプレイヤー
 // ---------------------------------------------------------------------------
@@ -46,7 +48,21 @@ function createFakePlayer() {
     relink: {},
     /** キュー投入の応答を遅らせる(ミリ秒) */
     postDelayMs: 0,
+    /** Spotify上のプレイリストの中身 { id: [uri] }(ローカルファイルを「N曲目から再生」で流す用) */
+    playlists: {},
+    /** 再生中の端末に入っているローカルファイル */
+    localFiles: new Set(),
+    /**
+     * 端末に無いローカルファイルを再生しようとしたときの動き(本物の挙動は端末により不明なので両方試す)
+     *  'skip'  … プレイリストの次の曲へ進む
+     *  'stall' … その曲のまま止まる
+     */
+    missingLocal: 'skip',
+    /** 「プレイリストのN曲目から再生」で指定された曲の記録 */
+    contextPlays: [],
   };
+
+  const playable = (uri) => !isLocalUri(uri) || p.localFiles.has(uri);
 
   /** ホストがSpotifyアプリでプレイリストの index 番目の曲から再生を始める */
   p.playFromContext = (uris, index = 0) => {
@@ -54,11 +70,30 @@ function createFakePlayer() {
     p.play(uris[index]);
   };
 
-  /** キューが空のときに流れる「再生中のプレイリストの続き」 */
+  /** プレイリストのN曲目から再生(端末に無いローカルファイルは飛ばすか止まる) */
+  p.playContextAt = (uris, index) => {
+    p.context = { tracks: uris, index };
+    const uri = uris[index];
+    if (playable(uri)) return p.play(uri);
+    if (p.missingLocal === 'stall') {
+      p.current = { uri, duration_ms: p.defaultDurationMs };
+      p.progressMs = 0;
+      p.isPlaying = false;
+      return;
+    }
+    const next = p.nextFromContext();
+    if (next) p.play(next);
+    else p.isPlaying = false;
+  };
+
+  /** キューが空のときに流れる「再生中のプレイリストの続き」(端末に無いローカルファイルは飛ばす) */
   p.nextFromContext = () => {
-    if (!p.context || p.context.index + 1 >= p.context.tracks.length) return null;
-    p.context.index++;
-    return p.context.tracks[p.context.index];
+    while (p.context && p.context.index + 1 < p.context.tracks.length) {
+      p.context.index++;
+      const uri = p.context.tracks[p.context.index];
+      if (playable(uri)) return uri;
+    }
+    return null;
   };
 
   p.defaultDurationMs = 180000;
@@ -118,23 +153,52 @@ function installFakeFetch(player) {
       };
     }
 
+    const trackObj = (uri, durationMs) =>
+      isLocalUri(uri)
+        ? {
+            uri,
+            is_local: true,
+            id: null,
+            name: uri.split(':').pop(),
+            duration_ms: durationMs || player.defaultDurationMs,
+            artists: [{ name: 'Local Artist' }],
+            album: { name: 'Local', images: [] },
+          }
+        : {
+            uri,
+            id: uri.split(':').pop(),
+            name: uri.split(':').pop(),
+            duration_ms: durationMs || player.defaultDurationMs,
+            artists: [{ name: 'Artist' }],
+            album: { images: [{ url: 'http://img' }] },
+          };
+
     if (p === '/me/player' && method === 'GET') {
       if (!player.current) return json(null, 204);
       const relinked = player.relink[player.current.uri];
+      const item = trackObj(player.current.uri, player.current.duration_ms);
+      if (relinked) Object.assign(item, { uri: relinked, linked_from: { uri: player.current.uri } });
       return json({
         is_playing: player.isPlaying,
         progress_ms: player.progressMs,
         repeat_state: player.repeatState,
         device: { name: 'FakeDevice' },
-        item: {
-          uri: relinked || player.current.uri,
-          linked_from: relinked ? { uri: player.current.uri } : undefined,
-          id: player.current.uri.split(':').pop(),
-          name: player.current.uri.split(':').pop(),
-          duration_ms: player.current.duration_ms,
-          artists: [{ name: 'Artist' }],
-          album: { images: [{ url: 'http://img' }] },
-        },
+        item,
+      });
+    }
+
+    const plMatch = p.match(/^\/playlists\/([^/]+)\/items$/);
+    if (plMatch && method === 'GET') {
+      const uris = player.playlists[plMatch[1]];
+      if (!uris) return json({ error: { status: 404, message: 'Not found' } }, 404);
+      const offset = Number(u.searchParams.get('offset') || 0);
+      const limit = Number(u.searchParams.get('limit') || 50);
+      return json({
+        items: uris.slice(offset, offset + limit).map((uri) => ({ added_at: 'x', is_local: isLocalUri(uri), item: trackObj(uri) })),
+        offset,
+        limit,
+        total: uris.length,
+        next: offset + limit < uris.length ? 'next' : null,
       });
     }
 
@@ -157,6 +221,8 @@ function installFakeFetch(player) {
 
     if (p === '/me/player/queue' && method === 'POST') {
       const uri = u.searchParams.get('uri');
+      // 本物もキューにはSpotifyの曲・エピソードしか入れられない
+      if (isLocalUri(uri)) return json({ error: { status: 400, message: 'Unsupported uri kind' } }, 400);
       if (player.postDelayMs) await new Promise((r) => setTimeout(r, player.postDelayMs));
       if (player.rejectUris.has(uri)) {
         return json({ error: { status: 404, message: player.rejectMessage } }, 404);
@@ -177,12 +243,17 @@ function installFakeFetch(player) {
     }
 
     if (p === '/me/player/next' && method === 'POST') {
+      // 本物も、一時停止中に「次へ」を押すと次の曲が再生される
       if (player.queue.length) {
         const next = player.queue.shift();
         player.play(next.uri, next.duration_ms);
+        player.isPlaying = true;
       } else {
         const ctxNext = player.nextFromContext();
-        if (ctxNext) player.play(ctxNext);
+        if (ctxNext) {
+          player.play(ctxNext);
+          player.isPlaying = true;
+        }
       }
       if (player.textReplies) return { ok: true, status: 200, text: async () => 'yc2goXWrtwFAKE' };
       return json(null, 204);
@@ -191,10 +262,21 @@ function installFakeFetch(player) {
     if (p === '/me/player/play' && method === 'PUT') {
       const body = JSON.parse(opts.body || '{}');
       if (body.uris && body.uris.length) {
+        // 本物もローカルファイルのURIを直接指定した再生は受け付けない
+        if (isLocalUri(body.uris[0])) return json({ error: { status: 400, message: 'Invalid track uri' } }, 400);
         player.context = null; // 曲を直接指定して再生すると、元のプレイリストの続きは無くなる
+        player.isPlaying = true;
         player.play(body.uris[0]);
+      } else if (body.context_uri) {
+        const uris = player.playlists[body.context_uri.split(':').pop()];
+        if (!uris) return json({ error: { status: 404, message: 'Context not found' } }, 404);
+        player.isPlaying = true;
+        player.playContextAt(uris, (body.offset && body.offset.position) || 0);
+        player.contextPlays.push(uris[(body.offset && body.offset.position) || 0]);
+        return json(null, 204);
+      } else {
+        player.isPlaying = true;
       }
-      player.isPlaying = true;
       return json(null, 204);
     }
 
@@ -230,7 +312,7 @@ const _state = {
   },
   get: () => ({ pending: room.pending, queuedTrack: room.queuedTrack, history: room.history }),
   reset: () => {
-    room = new JamRoom({ clientId: 'id', clientSecret: 'secret', log: quietLog });
+    room = new JamRoom({ clientId: 'id', clientSecret: 'secret', log: quietLog, localVerifyDelayMs: 0 });
   },
 };
 
@@ -519,7 +601,10 @@ function assertNoDuplicateQueueing(player) {
   const plUris = (prefix, n) => Array.from({ length: n }, (_, i) => `spotify:track:${prefix}${i + 1}`);
   const fallbackOf = (uris) => ({
     id: 'pl', name: 'Fallback', image: null, pointer: 0,
-    tracks: uris.map((uri) => ({ uri, name: uri.split(':').pop(), artists: '', image: null, durationMs: 180000 })),
+    tracks: uris.map((uri, i) => ({
+      uri, name: uri.split(':').pop(), artists: '', image: null, durationMs: 180000,
+      ...(isLocalUri(uri) ? { local: true, pos: i, contextUri: 'spotify:playlist:pl' } : {}),
+    })),
   });
   const names = (uris) => uris.map((u) => u.split(':').pop());
   const corrections = (player) => player.apiCalls.filter((c) => c === 'PUT /me/player/play').length;
@@ -668,6 +753,240 @@ function assertNoDuplicateQueueing(player) {
     assert.strictEqual(room.queuedTrack.id, 'id-A1');
   });
 
+  console.log('ローカルファイルの曲');
+
+  const L = (n) => `spotify:local:Local+Artist:Local+Album:${n}`;
+  /** 仮想の時計で1秒刻みに再生を進める(ローカルファイルの切り替えは曲の終わり2秒前に行うため) */
+  const useClock = () => {
+    const c = { t: 1_000_000 };
+    room.now = () => c.t;
+    room.tokens.expires_at = c.t + 100 * 3600e3;
+    return c;
+  };
+  async function runFor(player, clock, seconds, stepMs = 1000) {
+    for (let i = 0; i < (seconds * 1000) / stepMs; i++) {
+      await pollTick();
+      player.advance(stepMs);
+      clock.t += stepMs;
+    }
+    await pollTick();
+  }
+  const guest = (spotifyId) => ({ access_token: 'g', refresh_token: 'g', expires_at: Date.now() + 3600e3, id: spotifyId, name: spotifyId });
+  const post = (path, body) => room.handle({ method: 'POST', path, query: {}, body, origin: 'x', code: '' });
+
+  await test('プレイリストのローカルファイルも、順番通りに流れる(端末にファイルがある場合)', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    const clock = useClock();
+    player.defaultDurationMs = 20000;
+    const mix = ['spotify:track:P1', L('L1'), 'spotify:track:P2', L('L2'), 'spotify:track:P3'];
+    player.playlists.mix = mix;
+    player.localFiles = new Set([L('L1'), L('L2')]);
+    await room.loadPlaylist('mix', { name: 'Mix', image: null });
+    assert.strictEqual(room.fallback.tracks.length, 5, 'ローカルファイルが読み込まれていない');
+    assert.deepStrictEqual(room.fallback.tracks.filter((t) => t.local).map((t) => t.pos), [1, 3]);
+    player.play('spotify:track:start');
+
+    await runFor(player, clock, 120);
+
+    assert.deepStrictEqual(names(player.playLog).slice(1, 6), ['P1', 'L1', 'P2', 'L2', 'P3'], names(player.playLog).join(','));
+    assert.deepStrictEqual(player.contextPlays, [L('L1'), L('L2')], 'ローカルファイルの流し方が想定外');
+    assert.ok(player.maxQueueLength <= 1);
+    assert.strictEqual(room.pollErr, null, 'エラー表示: ' + room.pollErr);
+    assert.strictEqual(room.notice, null, 'お知らせが出た: ' + (room.notice && room.notice.text));
+    assert.ok(room.history.some((h) => h.uri === L('L1')), '履歴にローカルファイルの曲が無い');
+  });
+
+  for (const mode of ['skip', 'stall']) {
+    await test(`再生中の端末にローカルファイルが無ければ、お知らせして飛ばす(端末の動き: ${mode})`, async () => {
+      const player = createFakePlayer();
+      installFakeFetch(player);
+      const clock = useClock();
+      player.defaultDurationMs = 20000;
+      player.missingLocal = mode;
+      player.playlists.mix = ['spotify:track:P1', L('L1'), 'spotify:track:P2', 'spotify:track:P3'];
+      await room.loadPlaylist('mix', { name: 'Mix', image: null });
+      player.play('spotify:track:start');
+
+      await runFor(player, clock, 160);
+
+      const played = names(player.playLog).slice(1);
+      assert.deepStrictEqual(played.slice(0, 6), ['P1', 'P2', 'P3', 'P1', 'P2', 'P3'], played.join(','));
+      assert.strictEqual(player.contextPlays.length, 1, '無いファイルを何度も流そうとした: ' + player.contextPlays.length);
+      assert.ok(/L1/.test(room.notice && room.notice.text), 'お知らせが出ていない');
+      assert.ok(!room.history.some((h) => h.uri === L('L1')), '流れていない曲が履歴に残った');
+      assert.strictEqual(room.pollErr, null, 'エラー表示: ' + room.pollErr);
+      assert.ok(player.isPlaying, '再生が止まったまま');
+    });
+  }
+
+  await test('ローカルファイルのリクエストは、ホスト本人のプレイリストからだけ受け付ける', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    room.guests.friend = guest('friend');
+    room.guests.hostphone = guest('host'); // ホストと同じSpotifyアカウントで連携した端末
+    const body = { uri: L('L9'), name: 'L9', contextUri: 'spotify:playlist:mine', pos: 1 };
+
+    let res = await post('/api/queue', { ...body, user: 'ken', clientId: 'friend' });
+    assert.strictEqual(res.status, 403, '友だちのローカルファイルを受け付けてしまった');
+    res = await post('/api/queue', { ...body, pos: undefined, user: 'ホスト', clientId: 'hostphone' });
+    assert.strictEqual(res.status, 400, '位置が無いのに受け付けた');
+    res = await post('/api/queue', { ...body, contextUri: 'javascript:x', user: 'ホスト', clientId: 'hostphone' });
+    assert.strictEqual(res.status, 400);
+    res = await post('/api/queue', { ...body, user: 'ホスト', clientId: 'hostphone' });
+    assert.strictEqual(res.status, 200, res.json.error);
+    assert.strictEqual(room.pending[0].local, true);
+  });
+
+  await test('ホストがリクエストしたローカルファイルの曲が流れる(プレイリストが編集されて位置がずれていても)', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    const clock = useClock();
+    player.defaultDurationMs = 20000;
+    room.guests.hostphone = guest('host');
+    // 選んだ時は2曲目(pos=1)だったが、その後プレイリストが編集されて4曲目に移動した
+    player.playlists.mine = ['spotify:track:M1', 'spotify:track:M2', 'spotify:track:M3', L('L9')];
+    player.localFiles = new Set([L('L9')]);
+    player.play('spotify:track:start');
+    await post('/api/queue', { uri: L('L9'), name: 'L9', contextUri: 'spotify:playlist:mine', pos: 1, user: 'ホスト', clientId: 'hostphone' });
+    await post('/api/queue', { uri: 'spotify:track:B1', name: 'B1', user: 'hana', clientId: 'c2' });
+
+    await runFor(player, clock, 60);
+
+    assert.deepStrictEqual(names(player.playLog).slice(1, 3), ['L9', 'B1'], names(player.playLog).join(','));
+    assert.deepStrictEqual(player.contextPlays, [L('L9')]);
+    assert.strictEqual(room.pending.length, 0);
+    assert.strictEqual(room.pollErr, null, 'エラー表示: ' + room.pollErr);
+  });
+
+  await test('次がローカルファイルの曲のとき、画面のスキップでその曲に切り替わる', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    useClock();
+    player.playlists.pl = [L('L1'), 'spotify:track:P2'];
+    player.localFiles = new Set([L('L1')]);
+    _state.setFallback(fallbackOf(player.playlists.pl));
+    player.play('spotify:track:start');
+    player.progressMs = 1000;
+    await pollTick();
+    assert.ok(room.queuedTrack && room.queuedTrack.local, '次の曲としてローカルファイルが押さえられていない');
+    assert.strictEqual(player.queue.length, 0, 'ローカルファイルをキューに入れようとした');
+
+    const res = await post('/api/skip', {});
+    assert.strictEqual(res.status, 200, res.json && res.json.error);
+    assert.strictEqual(player.current.uri, L('L1'));
+    await pollTick();
+    // P2 はプレイリストの続きとしてSpotify側でも次に並んでいるので、そのまま次の曲として扱われる
+    assert.strictEqual(room.queuedTrack && room.queuedTrack.uri, 'spotify:track:P2', '次の曲が用意されていない');
+    player.advance(180000);
+    assert.strictEqual(player.current.uri, 'spotify:track:P2');
+  });
+
+  await test('短い曲(30秒未満のジングル等)が途中で切られない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    const clock = useClock();
+    player.play('spotify:track:short', 25000);
+    _state.addPending(req('A1', 'taro', 'c1'));
+    for (let i = 0; i < 10; i++) {
+      await pollTick();
+      player.advance(3000);
+      clock.t += 3000;
+    }
+    assert.strictEqual(corrections(player), 0);
+    assert.ok(!player.apiCalls.includes('POST /me/player/next'), '短い曲が途中でスキップされた');
+    assert.deepStrictEqual(names(player.playLog), ['short', 'A1']);
+  });
+
+  await test('次がローカルファイルの曲のとき、Spotifyアプリでスキップしてもその曲に戻す', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    useClock();
+    player.playlists.pl = [L('L1'), 'spotify:track:P2'];
+    player.localFiles = new Set([L('L1')]);
+    _state.setFallback(fallbackOf(player.playlists.pl));
+    player.playFromContext(['spotify:track:X1', 'spotify:track:X2', 'spotify:track:X3'], 0);
+    player.progressMs = 1000;
+    await pollTick();
+    await global.fetch('https://api.spotify.com/v1/me/player/next', { method: 'POST' }); // X2 に進む
+    await pollTick();
+
+    assert.strictEqual(player.current.uri, L('L1'), '補正されていない: ' + player.current.uri);
+    assert.strictEqual(room.history.filter((h) => h.uri === L('L1')).length, 1);
+  });
+
+  await test('曲が終わって再生が止まっても、次のローカルファイルの曲を流す', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    const clock = useClock();
+    player.playlists.pl = [L('L1'), 'spotify:track:P2'];
+    player.localFiles = new Set([L('L1')]);
+    _state.setFallback(fallbackOf(player.playlists.pl));
+    player.play('spotify:track:start', 20000);
+    await pollTick();
+    // 3秒おきの確認で終わり際を逃し、キューも空なので曲の終わりで止まった
+    player.advance(20000);
+    clock.t += 20000;
+    assert.strictEqual(player.isPlaying, false);
+    await pollTick();
+    assert.strictEqual(player.current.uri, L('L1'));
+    assert.strictEqual(player.isPlaying, true);
+  });
+
+  console.log('名前とスマホごとの交代');
+
+  await test('同じ名前は別のスマホでは登録できない(表記揺れも同じとみなす)', async () => {
+    let r = await post('/api/name', { name: 'たろう', clientId: 'c1' });
+    assert.strictEqual(r.status, 200);
+    r = await post('/api/name', { name: 'たろう', clientId: 'c1' });
+    assert.strictEqual(r.status, 200, '自分の名前を登録し直せない');
+    r = await post('/api/name', { name: ' たろう ', clientId: 'c2' });
+    assert.strictEqual(r.status, 409);
+    r = await post('/api/name', { name: 'ＫＥＮ', clientId: 'c3' });
+    assert.strictEqual(r.status, 200);
+    r = await post('/api/name', { name: 'ken', clientId: 'c2' });
+    assert.strictEqual(r.status, 409, '全角/半角・大文字/小文字の違いを別の名前とみなした');
+    r = await post('/api/queue', { uri: 'spotify:track:A1', name: 'A1', user: 'たろう', clientId: 'c2' });
+    assert.strictEqual(r.status, 409);
+    assert.strictEqual(r.json.needName, true);
+    r = await post('/api/name', { name: '', clientId: 'c2' });
+    assert.strictEqual(r.status, 400);
+  });
+
+  await test('しばらく使われていない名前は、別のスマホの人が使える', async () => {
+    const clock = useClock();
+    await post('/api/name', { name: 'たろう', clientId: 'c1' });
+    clock.t += 13 * 3600e3;
+    const r = await post('/api/name', { name: 'たろう', clientId: 'c2' });
+    assert.strictEqual(r.status, 200);
+  });
+
+  await test('名前を変えると、まだ流れていない自分のリクエストの表示も変わる', async () => {
+    await post('/api/queue', { uri: 'spotify:track:A1', name: 'A1', user: 'たろう', clientId: 'c1' });
+    await post('/api/queue', { uri: 'spotify:track:B1', name: 'B1', user: 'はな', clientId: 'c2' });
+    await post('/api/name', { name: 'たろちゃん', clientId: 'c1' });
+    assert.deepStrictEqual(room.pending.map((t) => t.addedBy), ['たろちゃん', 'はな']);
+    const r = await post('/api/name', { name: 'たろう', clientId: 'c2' });
+    assert.strictEqual(r.status, 200, '変更前の名前が空かない');
+  });
+
+  await test('交代はスマホ単位: 名前を変えても割り込めず、同じ名前の別のスマホは別の人として交代する', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    // 古い版で登録された、同じ名前の別人(c1 と c3)
+    _state.addPending(req('A1', 'taro', 'c1'));
+    _state.addPending(req('A2', 'taro', 'c1'));
+    _state.addPending(req('C1', 'taro', 'c3'));
+    // c2 は名前を変えながら2曲入れる(名前を変えても同じ人)
+    _state.addPending(req('B1', 'hana', 'c2'));
+    _state.addPending(req('B2', 'hana2', 'c2'));
+
+    await simulate(player, { seconds: 60 * 18 });
+
+    assert.deepStrictEqual(names(player.playLog).slice(1), ['A1', 'C1', 'B1', 'A2', 'B2']);
+  });
+
   console.log('パーティーの再現(ランダムな操作を長時間続ける)');
 
   // 再現できるように種(seed)付きの乱数を使う
@@ -689,6 +1008,10 @@ function assertNoDuplicateQueueing(player) {
       room.tokens.expires_at = clock + 100 * 3600e3;
 
       const fbUris = plUris('P', 8);
+      // 4曲目はローカルファイル(再生中の端末に入っている)
+      fbUris[3] = 'spotify:local:Art:Alb:P4';
+      player.playlists.pl = fbUris;
+      player.localFiles = new Set([fbUris[3]]);
       _state.setFallback(fallbackOf(fbUris));
       // 半分はホストがSpotifyでそのプレイリストを流し始めた状態から
       if (seed % 2) player.playFromContext(fbUris, Math.floor(rand() * 8));
@@ -707,8 +1030,10 @@ function assertNoDuplicateQueueing(player) {
         const [user, cid] = pick(users);
         if (r < 0.12) {
           const uri = `spotify:track:R${++seq}`;
-          added.set(uri, user);
-          await room.handle({ method: 'POST', path: '/api/queue', query: {}, body: { uri, name: 'R' + seq, user, clientId: cid }, origin: 'x', code: '' });
+          const res = await room.handle({ method: 'POST', path: '/api/queue', query: {}, body: { uri, name: 'R' + seq, user, clientId: cid }, origin: 'x', code: '' });
+          // 1人30曲の上限で断られたものは数えない
+          if (res.status === 200) added.set(uri, user);
+          else assert.strictEqual(res.status, 429, '追加が想定外の理由で失敗: ' + JSON.stringify(res.json));
         } else if (r < 0.16) {
           const mine = room.pending.filter((t) => t.clientId === cid && !(room.queuedTrack && room.queuedTrack.id === t.id));
           if (mine.length) {

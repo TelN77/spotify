@@ -88,6 +88,11 @@ h1 { font-size: 1.15rem; }
 .tag.mine { background: #14401f; color: #6fd88a; }
 .tag.playlist { background: #2b2b45; color: #9a9ae0; }
 .tag.queued { background: #103a28; color: var(--green); border: 1px solid var(--green); }
+.tag.local { background: #3d3220; color: #e8c37a; }
+.track-list li.unavailable img,
+.track-list li.unavailable .t-main { opacity: 0.45; }
+.btn-add.btn-blocked { background: var(--card2); color: var(--muted); }
+#playlist-info { white-space: pre-line; }
 .num { color: var(--muted); font-size: 0.8rem; width: 18px; text-align: right; flex-shrink: 0; }
 
 /* ボタン */

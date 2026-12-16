@@ -8,7 +8,7 @@
  */
 
 const assert = require('assert');
-const { extractTracks, playlistTrackCount, parsePlaylistId } = require('../core/room.js');
+const { extractTracks, extractPlaylistEntries, sameUri, playlistTrackCount, parsePlaylistId } = require('../core/room.js');
 
 let failures = 0;
 function test(name, fn) {
@@ -93,6 +93,45 @@ test('別名フィールドにも対応する', () => {
 test('曲数が分からない場合は null(UIで「0曲」と誤表示しない)', () => {
   assert.strictEqual(playlistTrackCount({ name: 'PL' }), null);
   assert.strictEqual(playlistTrackCount({ tracks: {} }), null);
+});
+
+console.log('ローカルファイルの曲');
+
+// 本物のSpotifyが返すローカルファイルの形(id が無く、uri が spotify:local:...)
+const localTrack = (n) => ({
+  uri: `spotify:local:My+Band:My+Album:${n}:213`,
+  id: null,
+  is_local: true,
+  name: n,
+  duration_ms: 213000,
+  artists: [{ name: 'My Band' }],
+  album: { name: 'My Album', images: [] },
+});
+const spotifyTrack = (n) => ({ uri: 'spotify:track:' + n, id: n, name: n, artists: [], album: { images: [] } });
+
+test('検索・お気に入り用の取り出しでは、ローカルファイルは含めない', () => {
+  assert.deepStrictEqual(extractTracks({ items: [{ track: spotifyTrack('A') }, { track: localTrack('L') }] }).map((t) => t.name), ['A']);
+});
+
+test('プレイリストの曲としては、ローカルファイルも位置付きで取り出す', () => {
+  const page = {
+    offset: 100,
+    items: [{ item: spotifyTrack('A') }, { item: localTrack('L') }, { item: null }, { item: localTrack('M') }],
+  };
+  const out = extractPlaylistEntries(page, 100, 'PLID');
+  assert.deepStrictEqual(out.map((t) => t.name), ['A', 'L', 'M']);
+  assert.strictEqual(out[0].local, undefined);
+  assert.deepStrictEqual(
+    out.filter((t) => t.local).map((t) => [t.pos, t.contextUri, t.trackId]),
+    [[101, 'spotify:playlist:PLID', null], [103, 'spotify:playlist:PLID', null]],
+    '削除済みの曲(null)があっても位置がずれてはいけない'
+  );
+});
+
+test('ローカルファイルのURIは、空白の表記揺れ(+ と %20)を同じ曲とみなす', () => {
+  assert.ok(sameUri('spotify:local:My+Band:Album:Song:200', 'spotify:local:My%20Band:Album:Song:200'));
+  assert.ok(!sameUri('spotify:local:A:B:C:1', 'spotify:local:A:B:D:1'));
+  assert.ok(!sameUri('spotify:track:X', 'spotify:track:Y'));
 });
 
 console.log('プレイリストIDの解釈');

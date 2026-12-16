@@ -290,6 +290,44 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(r.pending.length, 0);
   });
 
+  await test('ローカルファイルのURIは形式と付随情報をチェックする', async () => {
+    const r = newRoom();
+    r.hostProfile = { id: 'host' };
+    r.guests.h = { access_token: 'x', refresh_token: 'x', expires_at: Date.now() + 3600e3, id: 'host', name: 'H' };
+    const base = { user: 'ホスト', clientId: 'h', contextUri: 'spotify:playlist:abc', pos: 0 };
+    let res = await r.handle(req({ method: 'POST', path: '/api/queue', body: { ...base, uri: 'spotify:local:a b:c' } }));
+    assert.strictEqual(res.status, 400, '空白入りのURIを受け付けた');
+    res = await r.handle(req({ method: 'POST', path: '/api/queue', body: { ...base, uri: 'spotify:local:A:B:C:1', pos: 1.5 } }));
+    assert.strictEqual(res.status, 400, '整数でない位置を受け付けた');
+    res = await r.handle(req({ method: 'POST', path: '/api/queue', body: { ...base, uri: 'spotify:local:A:B:C:1' } }));
+    assert.strictEqual(res.status, 200);
+    const st = r.stateJson();
+    assert.strictEqual(st.pending[0].local, true);
+    assert.strictEqual(st.pending[0].trackId, null);
+  });
+
+  console.log('名前');
+
+  await test('名前の登録は保存され、再起動後も別の人は同じ名前を使えない', async () => {
+    const a = newRoom();
+    let res = await a.handle(req({ method: 'POST', path: '/api/name', body: { name: 'たろう', clientId: 'c1' } }));
+    assert.strictEqual(res.status, 200);
+    assert.ok(a.dirty);
+    const b = newRoom();
+    b.restore(JSON.parse(JSON.stringify(a.snapshot())));
+    res = await b.handle(req({ method: 'POST', path: '/api/name', body: { name: 'たろう', clientId: 'c2' } }));
+    assert.strictEqual(res.status, 409);
+    assert.ok(!JSON.stringify(b.snapshot().members).includes('c1'), '名前の登録に端末の秘密のIDがそのまま保存されている');
+  });
+
+  await test('画面に配る状態には、交代の判定用の情報(端末の印)を出さない', async () => {
+    const r = newRoom();
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'u', clientId: 'secret-client' } }));
+    const s = JSON.stringify(r.stateJson());
+    assert.ok(!s.includes('secret-client'));
+    assert.ok(!('lastPlayedBy' in r.stateJson()));
+  });
+
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);
 })();

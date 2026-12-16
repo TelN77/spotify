@@ -37,6 +37,7 @@ const player = {
   dupeQueueEvents: [],
   tokenRequests: 0,
   liked: new Set(),
+  contextPlays: [],
 };
 
 function advance() {
@@ -58,14 +59,22 @@ function playTrack(uri) {
   player.playLog.push(uri);
 }
 
-const trackObj = (uri) => ({
-  uri,
-  id: uri.split(':').pop(),
-  name: uri.split(':').pop(),
-  duration_ms: TRACK_MS,
-  artists: [{ name: 'Artist' }],
-  album: { images: [{ url: 'https://img.test/l' }, { url: 'https://img.test/s' }] },
-});
+/** フォールバックのプレイリスト(3曲目はローカルファイル。この偽の端末には入っている) */
+const LOCAL = 'spotify:local:Me:Mine:L1';
+const PLAYLIST = ['spotify:track:P1', LOCAL, 'spotify:track:P2', 'spotify:track:P3'];
+const shortName = (uri) => uri.split(':').pop();
+
+const trackObj = (uri) =>
+  uri.startsWith('spotify:local:')
+    ? { uri, id: null, is_local: true, name: shortName(uri), duration_ms: TRACK_MS, artists: [{ name: 'Me' }], album: { name: 'Mine', images: [] } }
+    : {
+        uri,
+        id: uri.split(':').pop(),
+        name: uri.split(':').pop(),
+        duration_ms: TRACK_MS,
+        artists: [{ name: 'Artist' }],
+        album: { images: [{ url: 'https://img.test/l' }, { url: 'https://img.test/s' }] },
+      };
 
 const fake = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -112,6 +121,8 @@ const fake = http.createServer((req, res) => {
     }
     if (p === '/v1/me/player/queue' && req.method === 'POST') {
       const uri = url.searchParams.get('uri');
+      // 本物もローカルファイルはキューに入れられない
+      if (uri.startsWith('spotify:local:')) return send(400, { error: { status: 400, message: 'Unsupported uri kind' } });
       if (player.queue.includes(uri)) player.dupeQueueEvents.push(uri);
       player.queue.push(uri);
       // 本物のSpotifyは成功時にJSONでない文字列を返すことがあるので、それを真似る
@@ -126,7 +137,14 @@ const fake = http.createServer((req, res) => {
     }
     if (p === '/v1/me/player/play') {
       const j = JSON.parse(body || '{}');
-      if (j.uris && j.uris[0]) playTrack(j.uris[0]);
+      if (j.uris && j.uris[0]) {
+        if (j.uris[0].startsWith('spotify:local:')) return send(400, { error: { status: 400, message: 'Invalid track uri' } });
+        playTrack(j.uris[0]);
+      } else if (j.context_uri) {
+        // 「プレイリストのN曲目から再生」(ローカルファイルを流す唯一の方法)
+        player.contextPlays.push(PLAYLIST[j.offset.position]);
+        playTrack(PLAYLIST[j.offset.position]);
+      }
       return send(204);
     }
     if (p === '/v1/me/player/repeat') {
@@ -148,7 +166,13 @@ const fake = http.createServer((req, res) => {
       });
     }
     if (/^\/v1\/playlists\/[^/]+\/items$/.test(p)) {
-      return send(200, { items: ['P1', 'P2', 'P3'].map((n) => ({ track: trackObj('spotify:track:' + n) })), next: null });
+      const offset = Number(url.searchParams.get('offset') || 0);
+      const limit = Number(url.searchParams.get('limit') || 50);
+      return send(200, {
+        items: PLAYLIST.slice(offset, offset + limit).map((uri) => ({ is_local: uri.startsWith('spotify:local:'), item: trackObj(uri) })),
+        offset,
+        next: offset + limit < PLAYLIST.length ? 'next' : null,
+      });
     }
     if (/^\/v1\/playlists\/[^/]+\/tracks$/.test(p)) {
       // 旧API(2026年2月の仕様変更後は403)
@@ -323,7 +347,9 @@ async function main() {
       const r = await api('/api/playlist', { method: 'POST', body: JSON.stringify({ playlist: 'MYPLAYLIST000000001', name: 'Mine' }) });
       const j = await r.json();
       assert.strictEqual(r.status, 200, JSON.stringify(j));
-      assert.strictEqual(j.count, 3);
+      assert.strictEqual(j.count, 4, 'ローカルファイルを含めて4曲のはず');
+      const s = await (await api('/api/state')).json();
+      assert.strictEqual(s.fallback.localCount, 1);
     });
 
     await step('ゲストがSpotify連携して、曲をお気に入りに追加できる', async () => {
@@ -342,6 +368,16 @@ async function main() {
       assert.deepStrictEqual(after.saved, { 'spotify:track:S1': true });
     });
 
+    await step('マイプレイリストにローカルファイルの曲が位置付きで出る(ホスト本人なら追加できる)', async () => {
+      const j = await (await api('/api/my/playlist-tracks?clientId=guest1&id=MYPLAYLIST000000001')).json();
+      const local = j.tracks.find((t) => t.local);
+      assert.ok(local, 'ローカルファイルの曲が無い');
+      assert.strictEqual(local.pos, 1);
+      assert.strictEqual(local.contextUri, 'spotify:playlist:MYPLAYLIST000000001');
+      // 偽のSpotifyでは、ゲストもホストと同じアカウント
+      assert.strictEqual(j.localAllowed, true);
+    });
+
     await step('リクエストを追加できる', async () => {
       const add = (n, user, clientId) =>
         api('/api/queue', { method: 'POST', body: JSON.stringify({ uri: 'spotify:track:' + n, name: n, user, clientId }) });
@@ -351,6 +387,13 @@ async function main() {
       }
       const s = await (await api('/api/state')).json();
       assert.strictEqual(s.pending.length, 3);
+    });
+
+    await step('同じ名前は別のスマホでは使えない', async () => {
+      const r = await api('/api/name', { method: 'POST', body: JSON.stringify({ name: 'taro', clientId: 'c3' }) });
+      assert.strictEqual(r.status, 409);
+      const ok = await api('/api/name', { method: 'POST', body: JSON.stringify({ name: 'ken', clientId: 'c3' }) });
+      assert.strictEqual(ok.status, 200);
     });
 
     await step('ライブ配信(SSE)で状態が届く', async () => {
@@ -366,14 +409,16 @@ async function main() {
       assert.ok(JSON.parse(text.slice(6)).authorized);
     });
 
-    console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約30秒)');
-    await sleep(TRACK_MS * 5);
+    console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約45秒)');
+    await sleep(TRACK_MS * 7 + 3000);
 
     await step('画面を閉じていても、交通整理された順に再生が進む', async () => {
       const played = player.playLog.filter((u) => u !== 'spotify:track:start').map((u) => u.split(':').pop());
       // taro → hana → taro の順(同じ人が連続しない)、その後プレイリストへ
       assert.deepStrictEqual(played.slice(0, 3), ['A1', 'B1', 'A2'], '再生順: ' + played.join(', '));
-      assert.ok(played.slice(3).every((n) => /^P\d$/.test(n)), 'リクエスト後にプレイリストが流れていない: ' + played.join(', '));
+      // その後はプレイリストの順(ローカルファイルの曲も順番通り)
+      assert.deepStrictEqual(played.slice(3, 6), ['P1', 'L1', 'P2'], '再生順: ' + played.join(', '));
+      assert.deepStrictEqual(player.contextPlays, [LOCAL], 'ローカルファイルの流し方が想定外');
     });
 
     await step('同じ曲を二重にキューへ入れていない', async () => {
@@ -385,7 +430,8 @@ async function main() {
       assert.ok(s.queuedTrack, '投入済みの曲が無い');
       assert.strictEqual(s.preview[0].id, s.queuedTrack.id, '先頭が投入済みの曲ではない: ' + s.preview[0].name);
       assert.strictEqual(s.preview[0].queued, true);
-      assert.strictEqual(s.preview[0].uri, player.queue[0], 'Spotifyの実際のキューと食い違っている');
+      if (s.queuedTrack.local) assert.strictEqual(player.queue.length, 0, 'ローカルファイルの前に別の曲がキューにある');
+      else assert.strictEqual(s.preview[0].uri, player.queue[0], 'Spotifyの実際のキューと食い違っている');
     });
 
     await step('Spotifyの応答が原因のエラーが画面に出ていない', async () => {
@@ -405,7 +451,7 @@ async function main() {
     await step('再起動してもログイン状態とプレイリスト設定が残っている', async () => {
       const s = await (await api('/api/state')).json();
       assert.strictEqual(s.authorized, true, '再ログインが必要になっている');
-      assert.strictEqual(s.fallback && s.fallback.count, 3, 'プレイリスト設定が消えている');
+      assert.strictEqual(s.fallback && s.fallback.count, 4, 'プレイリスト設定が消えている');
       // クラウド版は再生履歴(公平さの判定材料)も保存する
       if (TARGET === 'worker') assert.ok(s.history.length >= 3, '履歴が消えている: ' + s.history.length);
     });

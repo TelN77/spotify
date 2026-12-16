@@ -102,19 +102,42 @@ async function jsonFetch(url, opts = {}) {
 // 名前入力
 // ---------------------------------------------------------------------------
 
-function showNameModal() {
+function showNameModal(error) {
   $('name-modal').classList.remove('hidden');
+  $('name-error').textContent = error || '';
+  $('name-error').classList.toggle('hidden', !error);
   $('name-input').value = myName;
   $('name-input').focus();
 }
 
-$('name-save').addEventListener('click', () => {
-  const v = $('name-input').value.trim();
-  if (!v) return;
+/**
+ * 名前をサーバーに登録する(同じ名前を別の人が使っていたら断られる)。
+ * 通信できない場合は、とりあえずこの端末にだけ覚えておく(曲を追加するときに改めて確認される)。
+ */
+async function registerName(v) {
+  try {
+    await jsonFetch('/api/name', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: v, clientId }),
+    });
+  } catch (e) {
+    if (e.status === 409 || e.status === 400) return e.message;
+  }
   myName = v;
   localStorage.setItem('jam.name', myName);
-  $('name-modal').classList.add('hidden');
   renderMe();
+  return null;
+}
+
+$('name-save').addEventListener('click', async () => {
+  const v = $('name-input').value.trim();
+  if (!v) return;
+  $('name-save').disabled = true;
+  const error = await registerName(v);
+  $('name-save').disabled = false;
+  if (error) return showNameModal(error);
+  $('name-modal').classList.add('hidden');
 });
 $('name-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') $('name-save').click();
@@ -128,7 +151,14 @@ function renderMe() {
   if (r) r.addEventListener('click', (e) => { e.preventDefault(); showNameModal(); });
 }
 
-if (!myName) showNameModal();
+if (!myName) {
+  showNameModal();
+} else {
+  // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
+  registerName(myName).then((error) => {
+    if (error) showNameModal(error);
+  });
+}
 renderMe();
 
 // ---------------------------------------------------------------------------
@@ -139,10 +169,8 @@ async function loadGuestStatus() {
   try {
     guest = await jsonFetch('/api/me?clientId=' + clientId);
     if (guest.connected && !myName && guest.name) {
-      myName = guest.name;
-      localStorage.setItem('jam.name', myName);
-      $('name-modal').classList.add('hidden');
-      renderMe();
+      // Spotifyの表示名を名前の候補にする(他の人が使っていたら名前入力のまま)
+      if (!(await registerName(guest.name))) $('name-modal').classList.add('hidden');
     }
     renderConnectAreas();
     refreshSaved();
@@ -340,6 +368,7 @@ function trackRow(t, opts = {}) {
   } else {
     tags.push(`<span class="tag">${esc(t.addedBy)}</span>`);
   }
+  if (t.local) tags.push('<span class="tag local">ローカル</span>');
   if (opts.queued) tags.push('<span class="tag queued">投入済み</span>');
   const buttons = [];
   if (opts.movable && !opts.queued) {
@@ -419,12 +448,12 @@ function renderState() {
   if (state.playback && state.playback.active) {
     const p = state.playback;
     const by = p.addedBy
-      ? `<div class="np-by"><span class="tag ${p.addedBy === myName ? 'mine' : ''}">${esc(p.addedBy)}</span> のリクエスト</div>`
+      ? `<div class="np-by"><span class="tag ${p.owner && p.owner === myOwner ? 'mine' : ''}">${esc(p.addedBy)}</span> のリクエスト</div>`
       : '';
     np.innerHTML = `
-      <img src="${esc(p.track.imageLarge || p.track.image || '')}" alt="">
+      <img src="${esc(p.track.imageLarge || p.track.image || '')}" alt="" onerror="this.style.visibility='hidden'">
       <div>
-        <div class="np-title">${esc(p.track.name)}</div>
+        <div class="np-title">${esc(p.track.name)}${p.track.local ? ' <span class="tag local">ローカル</span>' : ''}</div>
         <div class="np-artist">${esc(p.track.artists)}</div>
         ${by}
         ${p.isPlaying ? '' : '<div class="np-paused">⏸ 一時停止中</div>'}
@@ -476,9 +505,13 @@ function renderState() {
           : '※ この操作はサーバーを動かしているPC上のブラウザ（http://127.0.0.1:8888）で行ってください'
       }</div>`;
   }
-  $('playlist-info').textContent = state.fallback
-    ? `設定中: ${state.fallback.name}（${state.fallback.count}曲）`
-    : '未設定';
+  const fb = state.fallback;
+  let info = fb ? `設定中: ${fb.name}（${fb.count}曲）` : '未設定';
+  if (fb && fb.localCount) {
+    info += `\nローカルファイル${fb.localCount}曲を含みます。音楽を流している端末にそのファイルが入っていれば流れ、無ければ飛ばします。`;
+  }
+  if (fb && fb.skippedCount) info += `\n流せなかった${fb.skippedCount}曲は飛ばしています（プレイリストを選び直すと再挑戦します）。`;
+  $('playlist-info').textContent = info;
 }
 
 // プログレスバー
@@ -495,19 +528,34 @@ setInterval(() => {
 // 曲追加(検索/お気に入り/プレイリスト共通)
 // ---------------------------------------------------------------------------
 
-function renderAddList(container, tracks) {
+const LOCAL_NOT_ALLOWED =
+  'ローカルファイルの曲は、音楽を流している端末（ホストのPC・スマホ）にしか入っていないため、' +
+  'ホスト本人が自分のプレイリストから追加したときだけ流せます。';
+
+/**
+ * 曲の一覧を表示する。opts.localAllowed はローカルファイルの曲を追加できるか
+ * (ホスト本人のSpotifyで連携しているときだけ)。
+ */
+function renderAddList(container, tracks, opts = {}) {
   container.innerHTML = tracks
-    .map(
-      (t, i) => `<li>
+    .map((t, i) => {
+      const blocked = t.local && !opts.localAllowed;
+      return `<li${blocked ? ' class="unavailable"' : ''}>
         <img src="${esc(t.image || '')}" alt="" onerror="this.style.visibility='hidden'">
         <div class="t-main">
           <div class="t-name">${esc(t.name)}</div>
           <div class="t-artist">${esc(t.artists)}</div>
         </div>
-        <button class="btn-add" data-add="${i}">＋</button>
-      </li>`
-    )
+        ${t.local ? '<span class="tag local">ローカル</span>' : ''}
+        ${blocked
+          ? `<button class="btn-add btn-blocked" data-local-info="${i}" aria-label="追加できない理由">？</button>`
+          : `<button class="btn-add" data-add="${i}">＋</button>`}
+      </li>`;
+    })
     .join('');
+  container.querySelectorAll('[data-local-info]').forEach((btn) => {
+    btn.addEventListener('click', () => alert(LOCAL_NOT_ALLOWED));
+  });
   container.querySelectorAll('[data-add]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       if (!myName) return showNameModal();
@@ -523,7 +571,8 @@ function renderAddList(container, tracks) {
       } catch (e) {
         btn.disabled = false;
         btn.textContent = '＋';
-        alert(e.message);
+        if (e.data && e.data.needName) showNameModal(e.message);
+        else alert(e.message);
       }
     });
   });
@@ -662,6 +711,7 @@ $('liked-more').addEventListener('click', () => {
 let playlistsLoaded = false;
 let plTracks = [];
 let plNextOffset = null;
+let plLocalAllowed = false;
 let currentPlaylist = null;
 
 async function loadPlaylists() {
@@ -711,7 +761,8 @@ async function openPlaylist(p, offset = 0) {
     );
     plTracks = plTracks.concat(json.tracks);
     plNextOffset = json.nextOffset;
-    renderAddList(list, plTracks);
+    plLocalAllowed = !!json.localAllowed;
+    renderAddList(list, plTracks, { localAllowed: plLocalAllowed });
     $('pl-more').classList.toggle('hidden', plNextOffset == null);
   } catch (e) {
     list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
