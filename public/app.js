@@ -165,33 +165,62 @@ function applyState(s) {
  * 数秒おきの取得(ポーリング)に切り替える。
  */
 let pollTimer = null;
+let es = null;
+let connecting = false;
+let lastMessageAt = 0;
 async function connect() {
+  if (connecting) return;
+  connecting = true;
+  if (es) {
+    es.close();
+    es = null;
+  }
   try {
     applyState(await jsonFetch('/api/state'));
+    lastMessageAt = Date.now();
   } catch {
+    connecting = false;
     setTimeout(connect, 3000);
     return;
   }
-  const es = new EventSource(withCode('/api/events'));
+  connecting = false;
+  const source = new EventSource(withCode('/api/events'));
+  es = source;
   let gotMessage = false;
   const fallbackTimer = setTimeout(() => {
-    if (!gotMessage) {
-      es.close();
+    if (!gotMessage && es === source) {
+      source.close();
+      es = null;
       startPolling();
     }
   }, 8000);
-  es.onmessage = (e) => {
+  source.onmessage = (e) => {
     gotMessage = true;
+    lastMessageAt = Date.now();
     clearTimeout(fallbackTimer);
     applyState(JSON.parse(e.data));
   };
-  es.onerror = () => {
-    es.close();
+  source.onerror = () => {
+    source.close();
     clearTimeout(fallbackTimer);
+    if (es !== source) return; // すでに別の接続に切り替わっている
+    es = null;
     if (gotMessage) setTimeout(connect, 3000);
     else startPolling();
   };
 }
+
+/**
+ * スマホのスリープや別アプリからの復帰で、ライブ配信が黙って止まることがある。
+ * 画面に戻ってきたとき、またはしばらく何も届かないときは、つなぎ直して最新の状態を取る。
+ */
+function reconnectIfStale(maxSilenceMs) {
+  if (pollTimer || connecting || document.visibilityState !== 'visible') return;
+  if (Date.now() - lastMessageAt > maxSilenceMs) connect();
+}
+document.addEventListener('visibilitychange', () => reconnectIfStale(5000));
+window.addEventListener('pageshow', () => reconnectIfStale(5000));
+setInterval(() => reconnectIfStale(45000), 10000);
 
 function startPolling() {
   if (pollTimer) return;
@@ -328,6 +357,7 @@ function render() {
   // 履歴
   $('history').innerHTML = state.history.map((t) => trackRow(t)).join('');
   $('history-empty').classList.toggle('hidden', state.history.length > 0);
+  $('history-count').textContent = state.history.length ? `（${state.history.length}曲）` : '';
 
   // ホスト設定
   const auth = $('auth-area');
@@ -591,6 +621,25 @@ $('pl-more').addEventListener('click', () => {
 // ---------------------------------------------------------------------------
 // ホスト設定
 // ---------------------------------------------------------------------------
+
+// 再生履歴は開閉できる(初期状態は閉じる。開閉状態は端末ごとに覚えておく)
+function setHistoryOpen(open) {
+  $('history-body').classList.toggle('hidden', !open);
+  $('history-toggle').querySelector('.chev').classList.toggle('open', open);
+  try {
+    localStorage.setItem('jam.historyOpen', open ? '1' : '0');
+  } catch { /* 保存できなくても動作には影響しない */ }
+}
+setHistoryOpen((() => {
+  try {
+    return localStorage.getItem('jam.historyOpen') === '1';
+  } catch {
+    return false;
+  }
+})());
+$('history-toggle').addEventListener('click', () => {
+  setHistoryOpen($('history-body').classList.contains('hidden'));
+});
 
 $('host-toggle').addEventListener('click', () => {
   $('host-body').classList.toggle('hidden');

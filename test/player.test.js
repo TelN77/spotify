@@ -34,10 +34,28 @@ function createFakePlayer() {
     textReplies: false,
     queuePostLies: false,
     queuePostFails: 0,
+    /** ホストがSpotifyで再生しているプレイリスト等: { tracks: [uri], index } */
+    context: null,
+    /** 次の1回だけ 429(アクセス制限)を返す: { path, retryAfter } */
+    rateLimitOnce: null,
   };
 
-  p.play = (uri, durationMs = 180000) => {
-    p.current = { uri, duration_ms: durationMs };
+  /** ホストがSpotifyアプリでプレイリストの index 番目の曲から再生を始める */
+  p.playFromContext = (uris, index = 0) => {
+    p.context = { tracks: uris, index };
+    p.play(uris[index]);
+  };
+
+  /** キューが空のときに流れる「再生中のプレイリストの続き」 */
+  p.nextFromContext = () => {
+    if (!p.context || p.context.index + 1 >= p.context.tracks.length) return null;
+    p.context.index++;
+    return p.context.tracks[p.context.index];
+  };
+
+  p.defaultDurationMs = 180000;
+  p.play = (uri, durationMs) => {
+    p.current = { uri, duration_ms: durationMs || p.defaultDurationMs };
     p.progressMs = 0;
     p.playLog.push(uri);
   };
@@ -51,10 +69,15 @@ function createFakePlayer() {
         p.play(p.current.uri, p.current.duration_ms);
       } else if (p.queue.length) {
         const next = p.queue.shift();
-        p.play(next.uri, next.duration_ms || 180000);
+        p.play(next.uri, next.duration_ms);
       } else {
-        p.progressMs = p.current.duration_ms;
-        p.isPlaying = false;
+        const ctxNext = p.nextFromContext();
+        if (ctxNext) {
+          p.play(ctxNext);
+        } else {
+          p.progressMs = p.current.duration_ms;
+          p.isPlaying = false;
+        }
       }
     }
   };
@@ -72,8 +95,20 @@ function installFakeFetch(player) {
     const json = (obj, status = 200) => ({
       ok: status >= 200 && status < 300,
       status,
+      headers: { get: () => null },
       text: async () => (obj === null ? '' : JSON.stringify(obj)),
     });
+
+    if (player.rateLimitOnce && player.rateLimitOnce.path === p) {
+      const retryAfter = String(player.rateLimitOnce.retryAfter);
+      player.rateLimitOnce = null;
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: (h) => (h.toLowerCase() === 'retry-after' ? retryAfter : null) },
+        text: async () => '',
+      };
+    }
 
     if (p === '/me/player' && method === 'GET') {
       if (!player.current) return json(null, 204);
@@ -94,9 +129,17 @@ function installFakeFetch(player) {
     }
 
     if (p === '/me/player/queue' && method === 'GET') {
+      // 本物と同じく、自分で入れた曲の後ろに「再生中のプレイリストの続き」も並び、
+      // 件数が少ないと同じ曲を繰り返して20件近くまで埋めて返す
+      const upcoming = player.context ? player.context.tracks.slice(player.context.index + 1) : [];
+      let items = [...player.queue.map((t) => t.uri), ...upcoming];
+      if (items.length && player.paddedQueue) {
+        const base = items;
+        while (items.length < 20) items = items.concat(base).slice(0, 20);
+      }
       return json({
         currently_playing: player.current ? { uri: player.current.uri } : null,
-        queue: player.queue.map((t) => ({ uri: t.uri, name: t.uri })),
+        queue: items.map((uri) => ({ uri, name: uri })),
       });
     }
 
@@ -120,7 +163,10 @@ function installFakeFetch(player) {
     if (p === '/me/player/next' && method === 'POST') {
       if (player.queue.length) {
         const next = player.queue.shift();
-        player.play(next.uri, next.duration_ms || 180000);
+        player.play(next.uri, next.duration_ms);
+      } else {
+        const ctxNext = player.nextFromContext();
+        if (ctxNext) player.play(ctxNext);
       }
       if (player.textReplies) return { ok: true, status: 200, text: async () => 'yc2goXWrtwFAKE' };
       return json(null, 204);
@@ -128,7 +174,10 @@ function installFakeFetch(player) {
 
     if (p === '/me/player/play' && method === 'PUT') {
       const body = JSON.parse(opts.body || '{}');
-      if (body.uris && body.uris.length) player.play(body.uris[0]);
+      if (body.uris && body.uris.length) {
+        player.context = null; // 曲を直接指定して再生すると、元のプレイリストの続きは無くなる
+        player.play(body.uris[0]);
+      }
       player.isPlaying = true;
       return json(null, 204);
     }
@@ -448,6 +497,175 @@ function assertNoDuplicateQueueing(player) {
     }
     assert.ok(player.queue.length <= 2, '安全装置が効いていない: ' + player.queue.length + '曲');
   });
+
+  console.log('ホストがSpotifyでプレイリストを流している場合');
+
+  const plUris = (prefix, n) => Array.from({ length: n }, (_, i) => `spotify:track:${prefix}${i + 1}`);
+  const fallbackOf = (uris) => ({
+    id: 'pl', name: 'Fallback', image: null, pointer: 0,
+    tracks: uris.map((uri) => ({ uri, name: uri.split(':').pop(), artists: '', image: null, durationMs: 180000 })),
+  });
+  const names = (uris) => uris.map((u) => u.split(':').pop());
+  const corrections = (player) => player.apiCalls.filter((c) => c === 'PUT /me/player/play').length;
+
+  await test('ホストが同じプレイリストを1曲目から流しても、1曲目を2回続けて流さない', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.paddedQueue = true;
+    const uris = plUris('P', 5);
+    _state.setFallback(fallbackOf(uris));
+    player.playFromContext(uris, 0);
+
+    await simulate(player, { seconds: 60 * 10 });
+
+    assert.deepStrictEqual(names(player.playLog).slice(0, 4), ['P1', 'P2', 'P3', 'P4']);
+    assert.strictEqual(corrections(player), 0, '曲の切り替え直しが発生した');
+  });
+
+  await test('ホストがプレイリストの途中の曲から流したら、その続きから流す', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.paddedQueue = true;
+    const uris = plUris('P', 5);
+    _state.setFallback(fallbackOf(uris));
+    player.playFromContext(uris, 2); // 3曲目から
+
+    await simulate(player, { seconds: 60 * 10 });
+
+    assert.deepStrictEqual(names(player.playLog).slice(0, 4), ['P3', 'P4', 'P5', 'P1']);
+    assert.strictEqual(corrections(player), 0, '曲の切り替え直しが発生した');
+  });
+
+  await test('リクエスト曲が再生中のプレイリストの先の方にあっても、ちゃんと次に流れる', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.paddedQueue = true;
+    const uris = plUris('X', 5);
+    player.playFromContext(uris, 0);
+    _state.addPending(req('X4', 'taro', 'c1')); // プレイリストの4曲目と同じ曲をリクエスト
+
+    await simulate(player, { seconds: 60 * 4 });
+
+    // 以前は「もうキューにある」と誤解して投入せず、X2が流れ始めてからX4に切り替え直していた
+    assert.deepStrictEqual(names(player.playLog).slice(0, 2), ['X1', 'X4'], names(player.playLog).join(','));
+    assert.strictEqual(corrections(player), 0, '曲の切り替え直しが発生した');
+  });
+
+  console.log('Spotifyのアクセス制限');
+
+  await test('「アクセスが多すぎる」(429)と言われたら、指定された時間は呼ばずに待つ', async () => {
+    const player = createFakePlayer();
+    installFakeFetch(player);
+    player.play('spotify:track:start');
+    let clock = 1_000_000;
+    room.now = () => clock;
+    room.tokens.expires_at = clock + 3600e3;
+    player.rateLimitOnce = { path: '/me/player', retryAfter: 5 };
+
+    await pollTick();
+    assert.ok(/待って/.test(room.pollErr || ''), 'エラー表示: ' + room.pollErr);
+    const callsAfterLimit = player.apiCalls.length;
+
+    clock += 3000; // まだ制限中
+    await pollTick();
+    assert.strictEqual(player.apiCalls.length, callsAfterLimit, '制限中にSpotifyを呼んでしまった');
+
+    clock += 3000; // 制限が解けた
+    await pollTick();
+    assert.ok(player.apiCalls.length > callsAfterLimit, '制限が解けても再開しない');
+    assert.strictEqual(room.pollErr, null);
+  });
+
+  console.log('パーティーの再現(ランダムな操作を長時間続ける)');
+
+  // 再現できるように種(seed)付きの乱数を使う
+  const rng = (seed) => () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed / 0x7fffffff;
+  };
+
+  for (const seed of [1, 2, 3, 4, 5]) {
+    await test(`シード${seed}: 3人が2時間 追加・取り消し・並べ替え、ホストがスキップ・一時停止しても破綻しない`, async () => {
+      const rand = rng(seed);
+      const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+      const player = createFakePlayer();
+      installFakeFetch(player);
+      player.paddedQueue = true;
+      player.defaultDurationMs = 30000; // 1曲30秒で早回し
+      let clock = 1_000_000;
+      room.now = () => clock;
+      room.tokens.expires_at = clock + 100 * 3600e3;
+
+      const fbUris = plUris('P', 8);
+      _state.setFallback(fallbackOf(fbUris));
+      // 半分はホストがSpotifyでそのプレイリストを流し始めた状態から
+      if (seed % 2) player.playFromContext(fbUris, Math.floor(rand() * 8));
+      else player.play('spotify:track:start');
+
+      const users = [['taro', 'c1'], ['hana', 'c2'], ['ken', 'c3']];
+      const added = new Map(); // uri -> user
+      const removed = new Set();
+      let seq = 0;
+      let maxQueue = 0;
+
+      for (let tick = 0; tick < 2400; tick++) {
+        await pollTick();
+        maxQueue = Math.max(maxQueue, player.queue.length);
+        const r = rand();
+        const [user, cid] = pick(users);
+        if (r < 0.12) {
+          const uri = `spotify:track:R${++seq}`;
+          added.set(uri, user);
+          await room.handle({ method: 'POST', path: '/api/queue', query: {}, body: { uri, name: 'R' + seq, user, clientId: cid }, origin: 'x', code: '' });
+        } else if (r < 0.16) {
+          const mine = room.pending.filter((t) => t.clientId === cid && !(room.queuedTrack && room.queuedTrack.id === t.id));
+          if (mine.length) {
+            const t = pick(mine);
+            const res = await room.handle({ method: 'DELETE', path: '/api/queue/' + t.id, query: {}, body: { clientId: cid }, origin: 'x', code: '' });
+            if (res.status === 200) removed.add(t.uri);
+          }
+        } else if (r < 0.22) {
+          const mine = room.pending.filter((t) => t.clientId === cid);
+          if (mine.length) {
+            const t = pick(mine);
+            await room.handle({ method: 'POST', path: `/api/queue/${t.id}/move`, query: {}, body: { clientId: cid, dir: pick(['up', 'down']) }, origin: 'x', code: '' });
+          }
+        } else if (r < 0.26) {
+          await global.fetch('https://api.spotify.com/v1/me/player/next', { method: 'POST' }); // ホストがスキップ
+        } else if (r < 0.28) {
+          player.isPlaying = !player.isPlaying; // 一時停止・再開
+        }
+        player.advance(3000);
+        clock += 3000;
+      }
+      // 最後に再開して、残りのリクエストを流し切る
+      player.isPlaying = true;
+      if (!player.current || player.progressMs >= player.current.duration_ms) player.play('spotify:track:resume');
+      for (let tick = 0; tick < 2000 && room.pending.length; tick++) {
+        await pollTick();
+        maxQueue = Math.max(maxQueue, player.queue.length);
+        player.advance(3000);
+        clock += 3000;
+      }
+
+      const log = player.playLog;
+      assert.ok(maxQueue <= 1, 'Spotifyのキューに曲が溜まった: 最大' + maxQueue + '曲');
+      assertNoDuplicateQueueing(player);
+      assert.strictEqual(room.pollErr, null, 'エラー表示: ' + room.pollErr);
+      assert.strictEqual(room.pending.length, 0, 'リクエストが流れ切らなかった: ' + room.pending.length + '曲');
+      for (const [uri] of added) {
+        const n = log.filter((u) => u === uri).length;
+        if (removed.has(uri)) assert.strictEqual(n, 0, '取り消した曲が流れた: ' + uri);
+        else assert.strictEqual(n, 1, `リクエスト ${uri} が${n}回流れた`);
+      }
+      // プレイリストの曲は順番通り(飛ばし・巻き戻しなし)
+      const plIdx = log.filter((u) => /:P\d+$/.test(u)).map((u) => Number(u.split(':P')[1]) - 1);
+      for (let i = 1; i < plIdx.length; i++) {
+        assert.strictEqual(plIdx[i], (plIdx[i - 1] + 1) % 8, `プレイリストの順番が飛んだ: ${plIdx.slice(Math.max(0, i - 3), i + 2).map((x) => 'P' + (x + 1)).join(',')}`);
+      }
+      console.log(`     (リクエスト${added.size}曲・取り消し${removed.size}曲・再生${log.length}曲・切り替え直し${corrections(player)}回)`);
+    });
+  }
 
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);

@@ -38,7 +38,7 @@ const MAX_ENQUEUE_PER_TRACK = 2;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.6';
+const APP_VERSION = '2026-12-16.7';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -207,6 +207,8 @@ class JamRoom {
     this.pollErr = null;
     /** 今の曲が流れている間にSpotifyのキューへ投入した回数(積み上がり防止の安全装置) */
     this.enqueuedThisTrack = 0;
+    /** Spotifyのアクセス制限(429)が解けるまでの時刻 */
+    this.rateLimitedUntil = 0;
     this.authError = null;
     this.lastTrackUri = null;
     this.lastProgressMs = null;
@@ -326,6 +328,8 @@ class JamRoom {
   /** 指定トークンでSpotify Web APIを呼ぶ。期限切れなら自動更新する */
   async apiWith(t, pathname, opts = {}, retried = false) {
     if (!t) throw new Error('not authorized');
+    // Spotifyから「アクセスが多すぎる」と言われている間は呼ばない(呼ぶほど制限が長引く)
+    if (this.now() < this.rateLimitedUntil) throw this.rateLimitError();
     if (this.now() > (t.expires_at || 0) - 30000) {
       await this.refreshToken(t);
       this.persist();
@@ -342,6 +346,13 @@ class JamRoom {
       await this.refreshToken(t);
       this.persist();
       return this.apiWith(t, pathname, opts, true);
+    }
+    if (res.status === 429) {
+      const header = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+      const sec = Math.min(Math.max(Number(header) || 5, 1), 600);
+      this.rateLimitedUntil = this.now() + sec * 1000;
+      this.log.warn(`[spotify] 429 アクセス制限 ${key}: ${sec}秒待ちます`);
+      throw this.rateLimitError();
     }
     if (res.status === 204) return null;
     const text = await res.text();
@@ -371,6 +382,13 @@ class JamRoom {
       err.status = res.status;
       throw err;
     }
+  }
+
+  rateLimitError() {
+    const sec = Math.max(1, Math.ceil((this.rateLimitedUntil - this.now()) / 1000));
+    const err = new Error(`Spotifyへのアクセスが多すぎるため、${sec}秒ほど待っています`);
+    err.status = 429;
+    return err;
   }
 
   api(pathname, opts) {
@@ -483,7 +501,7 @@ class JamRoom {
     if (req) return { ...req, source: 'request' };
     const fb = this.fallback;
     if (fb && fb.tracks.length) {
-      const index = fb.pointer % fb.tracks.length;
+      const index = this.nextPlaylistIndex();
       return {
         id: 'pl-' + crypto.randomUUID(),
         ...fb.tracks[index],
@@ -495,6 +513,35 @@ class JamRoom {
       };
     }
     return null;
+  }
+
+  /**
+   * 次に流すプレイリストの曲の位置。
+   * いま流れている曲と同じ曲は飛ばす(ホストがSpotifyで同じプレイリストを流し始めた場合に、
+   * 再生中の曲をもう一度キューに入れて2回続けて流してしまわないように)。
+   */
+  nextPlaylistIndex() {
+    const fb = this.fallback;
+    const len = fb.tracks.length;
+    let index = fb.pointer % len;
+    if (len > 1 && fb.tracks[index].uri === this.lastTrackUri) index = (index + 1) % len;
+    return index;
+  }
+
+  /**
+   * ホストがSpotifyで、フォールバックのプレイリストの曲を自分で選んで流し始めたら、
+   * そのプレイリストの続きから流す(毎回1曲目に戻らないように)。
+   */
+  followHostInPlaylist(uri) {
+    const fb = this.fallback;
+    if (!fb || !fb.tracks.length) return;
+    const idx = fb.tracks.findIndex((t) => t.uri === uri);
+    if (idx < 0) return;
+    const pointer = (idx + 1) % fb.tracks.length;
+    if (pointer === fb.pointer) return;
+    fb.pointer = pointer;
+    this.log.log('[playlist] ホストが選んだ曲の続きから流します:', fb.tracks[idx].name);
+    this.persist();
   }
 
   /** pickNext で選んだ曲が実際に使われたことを確定する */
@@ -521,7 +568,7 @@ class JamRoom {
     if (qt && qt.addedBy) lastMap[qt.addedBy] = this.now();
     let clock = this.now();
     const fb = this.fallback;
-    let plPointer = fb ? fb.pointer : 0;
+    let plPointer = fb && fb.tracks.length && !qt ? this.nextPlaylistIndex() : fb ? fb.pointer : 0;
     while (out.length < count) {
       const req = pickFrom(list, lastBy, lastMap);
       if (req) {
@@ -560,10 +607,13 @@ class JamRoom {
 
   async enqueueToSpotify(next) {
     // すでに同じ曲がSpotifyのキューに入っていれば投入しない(二重投入=同じ曲の連続再生を防ぐ)
+    // Spotifyのキュー一覧には、自分で入れた曲のあとに「再生中のプレイリストやアルバムの続き」も並び、
+    // 件数合わせで同じ曲が繰り返されることもある。なので「先頭にある = 次に流れる」場合だけ投入済みとみなす
     const q = await this.getSpotifyQueue();
-    const inQueue = (list) => list && list.some((t) => t.uri === next.uri);
-    if (inQueue(q)) {
-      this.log.log('[queue] 既にキューに存在するため投入をスキップ:', next.name);
+    const isNext = (list) => !!(list && list.length && list[0].uri === next.uri);
+    const count = (list) => (list ? list.filter((t) => t.uri === next.uri).length : null);
+    if (isNext(q)) {
+      this.log.log('[queue] 既にキューの先頭にあるため投入をスキップ:', next.name);
     } else {
       // 安全装置: 1曲の間にキューへ入れるのは本来1曲だけ。何が起きても積み上がらないようにする
       if (this.enqueuedThisTrack >= MAX_ENQUEUE_PER_TRACK) {
@@ -575,7 +625,11 @@ class JamRoom {
         await this.api('/me/player/queue?uri=' + encodeURIComponent(next.uri), { method: 'POST' });
       } catch (e) {
         // 失敗に見えても実際には入っていることがある。確かめて、本当に入っていない場合だけ失敗にする
-        if (!inQueue(await this.getSpotifyQueue())) throw e;
+        if (e.status === 429) throw e;
+        const after = await this.getSpotifyQueue();
+        const before = count(q);
+        const added = isNext(after) || (before !== null && after && count(after) > before);
+        if (!added) throw e;
         this.log.warn('[queue] 投入はエラー応答だったが、実際にはキューに入っていた:', next.name);
       }
     }
@@ -679,6 +733,9 @@ class JamRoom {
           return;
         }
         // 流すべき曲が無い場合はホストの手動選曲を尊重し、この曲の終わりから自動運転に戻る
+      }
+      if (!queuedStarted && !this.queuedTrack && (boundary || this.lastTrackUri === null)) {
+        this.followHostInPlaylist(cur.uri);
       }
       this.lastTrackUri = cur.uri;
       this.lastProgressMs = st.progress_ms;

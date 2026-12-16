@@ -72,9 +72,11 @@
 
   <!-- 履歴 -->
   <section class="card">
-    <h2>再生履歴</h2>
-    <ul id="history" class="track-list"></ul>
-    <div id="history-empty" class="muted">まだ履歴はありません</div>
+    <h2 class="collapsible" id="history-toggle">再生履歴 <span class="muted" id="history-count"></span> <span class="chev">▾</span></h2>
+    <div id="history-body" class="hidden">
+      <ul id="history" class="track-list"></ul>
+      <div id="history-empty" class="muted">まだ履歴はありません</div>
+    </div>
   </section>
 
   <!-- ホスト設定 -->
