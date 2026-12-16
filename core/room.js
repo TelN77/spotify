@@ -60,7 +60,7 @@ const LOCAL_SWITCH_MS = 2000;
 /** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
 const LOCAL_CHECK_MS = 8000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.9';
+const APP_VERSION = '2026-12-16.10';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -1419,7 +1419,7 @@ class JamRoom {
   async guestLiked(query) {
     const g = this.guestOf(query);
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
-    const offset = Number(query.offset || 0);
+    const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`);
     const items = (r && r.items) || [];
     return json({
@@ -1433,16 +1433,19 @@ class JamRoom {
   async guestPlaylists(query) {
     const g = this.guestOf(query);
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
-    const offset = Number(query.offset || 0);
+    const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     await this.ensureGuestId(g);
     const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`);
+    const own = ownPlaylistsOnly(r.items, g.id);
     return json({
-      playlists: ownPlaylistsOnly(r.items, g.id).map((p) => ({
+      playlists: own.map((p) => ({
         id: p.id,
         name: p.name,
         image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
         count: playlistTrackCount(p),
       })),
+      // 他の人が作ったプレイリスト(フォロー中など)はSpotifyの制限で中身を読めないため隠した件数
+      hidden: (r.items || []).filter(Boolean).length - own.length,
       nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
     });
   }
@@ -1451,7 +1454,7 @@ class JamRoom {
     const g = this.guestOf(query);
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
     const id = String(query.id || '');
-    const offset = Number(query.offset || 0);
+    const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return json({ error: 'プレイリストIDが不正です' }, 400);
     const page = await this.fetchPlaylistPage(g, id, offset);
     if (this.tokens && !this.hostProfile) await this.warmUp();
@@ -1621,16 +1624,18 @@ class JamRoom {
   async hostPlaylists(query) {
     if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
     await this.warmUp();
-    const offset = Number(query.offset || 0);
+    const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     const r = await this.api(`/me/playlists?limit=50&offset=${offset}`);
+    const own = ownPlaylistsOnly(r.items, this.hostProfile && this.hostProfile.id);
     return json({
-      playlists: ownPlaylistsOnly(r.items, this.hostProfile && this.hostProfile.id).map((p) => ({
+      playlists: own.map((p) => ({
         id: p.id,
         name: p.name,
         image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
         count: playlistTrackCount(p),
         owner: p.owner ? p.owner.display_name : null,
       })),
+      hidden: (r.items || []).filter(Boolean).length - own.length,
       nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
     });
   }

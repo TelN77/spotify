@@ -559,15 +559,25 @@ function renderAddList(container, tracks, opts = {}) {
   container.querySelectorAll('[data-add]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       if (!myName) return showNameModal();
+      if (btn.disabled) return;
       const t = tracks[Number(btn.dataset.add)];
+      // 送信中だけ押せなくする(二度押しで意図せず2回入るのを防ぐ)。
+      // 追加できたら少しの間 ✓ を見せて、また＋に戻す(同じ曲をもう一度入れたいこともあるため)
       btn.disabled = true;
-      btn.textContent = '✓';
+      btn.textContent = '…';
       try {
         await jsonFetch('/api/queue', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...t, user: myName, clientId }),
         });
+        btn.textContent = '✓';
+        btn.classList.add('added');
+        setTimeout(() => {
+          btn.textContent = '＋';
+          btn.classList.remove('added');
+          btn.disabled = false;
+        }, 1200);
       } catch (e) {
         btn.disabled = false;
         btn.textContent = '＋';
@@ -714,6 +724,97 @@ let plNextOffset = null;
 let plLocalAllowed = false;
 let currentPlaylist = null;
 
+// ---- プレイリスト一覧の共通部品(全件読み込み・★ピン留め・名前で絞り込み) ----
+
+/**
+ * ★を付けたプレイリスト(この端末にだけ保存)。
+ * Spotifyのフォルダ分けやピン留めはSpotifyのAPIから取得できないため、その代わりに使う。
+ */
+const PIN_KEY = 'jam.pinnedPlaylists';
+const pinnedPlaylists = (() => {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(PIN_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+})();
+function togglePin(id) {
+  if (pinnedPlaylists.has(id)) pinnedPlaylists.delete(id);
+  else pinnedPlaylists.add(id);
+  try {
+    localStorage.setItem(PIN_KEY, JSON.stringify([...pinnedPlaylists]));
+  } catch { /* 保存できなくても、開いている間は効く */ }
+}
+
+/** プレイリスト一覧を最後のページまで続けて読み込む(1回に返ってくるのは最大50件のため) */
+async function fetchAllPlaylists(baseUrl) {
+  const seen = new Set();
+  const playlists = [];
+  let hidden = 0;
+  let offset = 0;
+  for (let page = 0; page < 40 && offset != null; page++) {
+    const j = await jsonFetch(`${baseUrl}${baseUrl.includes('?') ? '&' : '?'}offset=${offset}`);
+    for (const p of j.playlists || []) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      playlists.push(p);
+    }
+    hidden += j.hidden || 0;
+    offset = j.nextOffset;
+  }
+  return { playlists, hidden };
+}
+
+/**
+ * プレイリスト一覧を描く。★を付けたものが上、絞り込み欄の文字を含むものだけ。
+ * Spotifyから届いた順番(ライブラリの順)はそのまま保つ。
+ */
+function renderPlaylistPicker(v) {
+  const q = v.filter.value.trim().toLowerCase();
+  const shown = v.playlists.filter((p) => !q || String(p.name || '').toLowerCase().includes(q));
+  const ordered = [
+    ...shown.filter((p) => pinnedPlaylists.has(p.id)),
+    ...shown.filter((p) => !pinnedPlaylists.has(p.id)),
+  ];
+  v.list.innerHTML = ordered.length
+    ? ordered
+        .map((p) => {
+          const pin = pinnedPlaylists.has(p.id);
+          return `<li data-pick="${esc(p.id)}" style="cursor:pointer">
+            <img src="${esc(p.image || '')}" alt="" onerror="this.style.visibility='hidden'">
+            <div class="t-main">
+              <div class="t-name">${esc(p.name)}</div>
+              <div class="t-artist">${v.sub(p)}</div>
+            </div>
+            <button class="btn-icon${pin ? ' pinned' : ''}" data-pin="${esc(p.id)}"
+              aria-label="${pin ? 'ピン留めを外す' : '上にピン留め'}">${pin ? '★' : '☆'}</button>
+            <span class="muted">${v.action}</span>
+          </li>`;
+        })
+        .join('')
+    : `<li class="muted">${q ? '見つかりません' : 'プレイリストが見つかりません'}</li>`;
+  const notes = [`全${v.playlists.length}件。☆を押すと上にピン留めできます（この端末だけ）`];
+  if (v.hidden) notes.push(`他の人が作ったプレイリスト${v.hidden}件は、Spotifyの制限で中身を読めないため出していません`);
+  v.note.textContent = notes.join('\n');
+  v.list.querySelectorAll('[data-pin]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePin(btn.dataset.pin);
+      renderPlaylistPicker(v);
+    });
+  });
+  v.list.querySelectorAll('[data-pick]').forEach((li) => {
+    li.addEventListener('click', () => {
+      const p = v.playlists.find((x) => x.id === li.dataset.pick);
+      if (p) v.onPick(p);
+    });
+  });
+  applyListHeight();
+}
+
+/** マイプレイリストタブの一覧(一度読み込んだら、戻るときは読み直さない) */
+let guestPicker = null;
+
 async function loadPlaylists() {
   playlistsLoaded = true;
   currentPlaylist = null;
@@ -722,32 +823,36 @@ async function loadPlaylists() {
   const list = $('pl-list');
   list.innerHTML = '<li class="muted">読み込み中…</li>';
   try {
-    const json = await jsonFetch(`/api/my/playlists?clientId=${clientId}`);
-    list.innerHTML = json.playlists
-      .map(
-        (p, i) => `<li data-pl="${i}" style="cursor:pointer">
-          <img src="${esc(p.image || '')}" alt="" onerror="this.style.visibility='hidden'">
-          <div class="t-main">
-            <div class="t-name">${esc(p.name)}</div>
-            <div class="t-artist">${countLabel(p.count)}</div>
-          </div>
-          <span class="muted">›</span>
-        </li>`
-      )
-      .join('');
-    list.querySelectorAll('[data-pl]').forEach((li) => {
-      li.addEventListener('click', () => {
-        const p = json.playlists[Number(li.dataset.pl)];
-        openPlaylist(p);
-      });
-    });
+    const { playlists, hidden } = await fetchAllPlaylists(`/api/my/playlists?clientId=${clientId}`);
+    guestPicker = {
+      list,
+      filter: $('pl-filter'),
+      note: $('pl-note'),
+      playlists,
+      hidden,
+      sub: (p) => countLabel(p.count),
+      action: '›',
+      onPick: (p) => openPlaylist(p),
+    };
+    showPlaylistList();
   } catch (e) {
     list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
   }
 }
 
+function showPlaylistList() {
+  if (!guestPicker) return loadPlaylists();
+  currentPlaylist = null;
+  $('pl-back-row').classList.add('hidden');
+  $('pl-more').classList.add('hidden');
+  $('pl-tools').classList.remove('hidden');
+  $('pl-filter').oninput = () => renderPlaylistPicker(guestPicker);
+  renderPlaylistPicker(guestPicker);
+}
+
 async function openPlaylist(p, offset = 0) {
   currentPlaylist = p;
+  $('pl-tools').classList.add('hidden');
   $('pl-back-row').classList.remove('hidden');
   $('pl-title').textContent = p.name;
   const list = $('pl-list');
@@ -769,7 +874,7 @@ async function openPlaylist(p, offset = 0) {
   }
 }
 
-$('pl-back').addEventListener('click', () => loadPlaylists());
+$('pl-back').addEventListener('click', () => showPlaylistList());
 $('pl-more').addEventListener('click', () => {
   if (currentPlaylist && plNextOffset != null) openPlaylist(currentPlaylist, plNextOffset);
 });
@@ -803,37 +908,29 @@ $('host-toggle').addEventListener('click', () => {
   $('host-toggle').querySelector('.chev').classList.toggle('open');
 });
 
+function closeHostPlaylists() {
+  $('host-pl-list').innerHTML = '';
+  $('host-pl-tools').classList.add('hidden');
+  $('host-pl-browse').textContent = '📀 自分のプレイリスト一覧から選ぶ';
+}
+
 $('host-pl-browse').addEventListener('click', async () => {
   const list = $('host-pl-list');
   // 開いている状態でもう一度押したら閉じる
-  if (list.innerHTML !== '') {
-    list.innerHTML = '';
-    $('host-pl-browse').textContent = '📀 自分のプレイリスト一覧から選ぶ';
-    return;
-  }
+  if (list.innerHTML !== '') return closeHostPlaylists();
   $('host-pl-browse').textContent = '📀 一覧を閉じる';
   list.innerHTML = '<li class="muted">読み込み中…</li>';
   try {
-    const json = await jsonFetch('/api/host/playlists');
-    if (!json.playlists.length) {
-      list.innerHTML = '<li class="muted">プレイリストが見つかりません</li>';
-      return;
-    }
-    list.innerHTML = json.playlists
-      .map(
-        (p, i) => `<li data-hostpl="${i}" style="cursor:pointer">
-          <img src="${esc(p.image || '')}" alt="" onerror="this.style.visibility='hidden'">
-          <div class="t-main">
-            <div class="t-name">${esc(p.name)}</div>
-            <div class="t-artist">${countLabel(p.count)}${p.owner ? ' / ' + esc(p.owner) : ''}</div>
-          </div>
-          <span class="muted">選ぶ</span>
-        </li>`
-      )
-      .join('');
-    list.querySelectorAll('[data-hostpl]').forEach((li) => {
-      li.addEventListener('click', async () => {
-        const p = json.playlists[Number(li.dataset.hostpl)];
+    const { playlists, hidden } = await fetchAllPlaylists('/api/host/playlists');
+    const picker = {
+      list,
+      filter: $('host-pl-filter'),
+      note: $('host-pl-note'),
+      playlists,
+      hidden,
+      sub: (p) => countLabel(p.count) + (p.owner ? ' / ' + esc(p.owner) : ''),
+      action: '選ぶ',
+      onPick: async (p) => {
         $('playlist-info').textContent = '読み込み中…';
         try {
           await jsonFetch('/api/playlist', {
@@ -841,13 +938,16 @@ $('host-pl-browse').addEventListener('click', async () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ playlist: p.id, name: p.name, image: p.image }),
           });
-          list.innerHTML = '';
-          $('host-pl-browse').textContent = '📀 自分のプレイリスト一覧から選ぶ';
+          closeHostPlaylists();
         } catch (e) {
           $('playlist-info').textContent = 'エラー: ' + e.message;
         }
-      });
-    });
+      },
+    };
+    $('host-pl-tools').classList.remove('hidden');
+    picker.filter.value = '';
+    picker.filter.oninput = () => renderPlaylistPicker(picker);
+    renderPlaylistPicker(picker);
   } catch (e) {
     list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
   }

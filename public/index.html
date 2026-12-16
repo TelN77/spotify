@@ -64,6 +64,10 @@
         <button id="pl-back" class="btn">← プレイリスト一覧へ</button>
         <span id="pl-title" class="muted"></span>
       </div>
+      <div id="pl-tools" class="pl-tools hidden">
+        <input type="search" id="pl-filter" placeholder="プレイリスト名で絞り込み" autocomplete="off">
+        <div class="muted pl-note" id="pl-note"></div>
+      </div>
       <ul id="pl-list" class="track-list scroll-box resizable"></ul>
       <button id="pl-more" class="btn btn-wide hidden">もっと見る</button>
     </div>
@@ -87,6 +91,10 @@
       <div class="field">
         <label>誰もリクエストしていない時に流すプレイリスト</label>
         <button id="host-pl-browse" class="btn btn-wide">📀 自分のプレイリスト一覧から選ぶ</button>
+        <div id="host-pl-tools" class="pl-tools hidden">
+          <input type="search" id="host-pl-filter" placeholder="プレイリスト名で絞り込み" autocomplete="off">
+          <div class="muted pl-note" id="host-pl-note"></div>
+        </div>
         <ul id="host-pl-list" class="track-list scroll-box"></ul>
         <div class="search-row" style="margin-top:8px">
           <input type="text" id="playlist-input" placeholder="またはURLを貼り付け">

@@ -227,6 +227,14 @@ input:focus { outline: 1px solid var(--green); }
   cursor: pointer;
 }
 .btn-icon.saved { color: var(--green); border-color: var(--green); }
+.btn-icon.pinned { color: #f5c542; border-color: #f5c542; }
+
+/* プレイリスト一覧の絞り込み・注記 */
+.pl-tools { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.pl-tools input { width: 100%; }
+.pl-note { font-size: 0.75rem; white-space: pre-line; }
+.pl-note:empty { display: none; }
+.btn-add.added { background: #14401f; color: #6fd88a; }
 .btn-icon:disabled { opacity: 0.5; }
 .np-actions { display: flex; gap: 4px; margin-top: 8px; }
 .np-actions .btn-icon { margin-left: 0; }

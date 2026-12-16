@@ -306,6 +306,29 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(st.pending[0].trackId, null);
   });
 
+  console.log('プレイリスト一覧');
+
+  await test('自分のプレイリストだけ返し、隠した件数と次のページ位置を返す(変な offset は0扱い)', async () => {
+    const { r, calls } = libRoom(() =>
+      ok({
+        items: [
+          { id: 'A', name: 'mine', owner: { id: 'u' }, images: [] },
+          { id: 'B', name: 'followed', owner: { id: 'other' }, images: [] },
+          null,
+          { id: 'C', name: 'collab', owner: { id: 'other' }, collaborative: true, images: [] },
+        ],
+        next: 'more',
+      })
+    );
+    r.guests.g1 = guestTok('playlist-read-private');
+    const res = await r.handle(req({ path: '/api/my/playlists', query: { clientId: 'g1', offset: 'abc' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.deepStrictEqual(res.json.playlists.map((p) => p.id), ['A', 'C']);
+    assert.strictEqual(res.json.hidden, 1);
+    assert.strictEqual(res.json.nextOffset, 4);
+    assert.ok(calls[0].includes('offset=0'), calls[0]);
+  });
+
   console.log('名前');
 
   await test('名前の登録は保存され、再起動後も別の人は同じ名前を使えない', async () => {
