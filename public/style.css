@@ -197,3 +197,9 @@ input:focus { outline: 1px solid var(--green); }
   width: min(90vw, 340px); display: flex; flex-direction: column; gap: 12px;
 }
 .modal-box h2 { font-size: 1.1rem; }
+
+.app-footer {
+  text-align: center;
+  font-size: 12px;
+  padding: 8px 0 32px;
+}

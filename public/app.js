@@ -264,6 +264,8 @@ function bindListButtons(container) {
 function render() {
   if (!state) return;
 
+  $('app-version').textContent = 'バージョン ' + (state.version || '不明(古い版)');
+
   // バナー
   const banner = $('banner');
   if (!state.authorized) {

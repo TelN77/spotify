@@ -37,6 +37,8 @@ const FALLBACK_PREVIEW_COUNT = 6;
 const MAX_ENQUEUE_PER_TRACK = 2;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+/** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
+const APP_VERSION = '2026-12-16.3';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -307,7 +309,11 @@ class JamRoom {
     });
     const text = await res.text();
     if (!res.ok) throw new Error(`token request failed: ${res.status} ${text.slice(0, 200)}`);
-    return JSON.parse(text);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`token request: 想定外の応答 ${text.slice(0, 100)}`);
+    }
   }
 
   async refreshToken(t) {
@@ -358,7 +364,9 @@ class JamRoom {
     } catch {
       // キュー追加・スキップなどの操作系APIは、成功時に空(204)ではなく
       // JSONでない文字列(例: "yc2goXWrtw...")を返すことがある。操作は成功しているので結果なしとして扱う
-      if ((opts.method || 'GET').toUpperCase() !== 'GET') return null;
+      const method = (opts.method || 'GET').toUpperCase();
+      this.log.log(`[spotify] JSONでない応答 ${method} ${key} ${res.status}: ${text.slice(0, 60)}`);
+      if (method !== 'GET') return null;
       const err = new Error(`Spotify API ${res.status} (${key}): 想定外の応答 ${text.slice(0, 100)}`);
       err.status = res.status;
       throw err;
@@ -727,6 +735,7 @@ class JamRoom {
     const qt = this.queuedTrack;
     const fb = this.fallback;
     return {
+      version: APP_VERSION,
       authorized: !!this.tokens,
       host: this.hostProfile ? this.hostProfile.display_name : null,
       authError: this.authError,
@@ -1063,6 +1072,7 @@ class JamRoom {
 
 module.exports = {
   JamRoom,
+  APP_VERSION,
   pickFrom,
   trackInfo,
   extractTracks,
