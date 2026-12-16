@@ -351,6 +351,14 @@ async function main() {
       assert.deepStrictEqual(player.dupeQueueEvents, []);
     });
 
+    await step('Spotifyに投入済みの曲が「次に再生」の先頭に投入済みとして出ている', async () => {
+      const s = await (await api('/api/state')).json();
+      assert.ok(s.queuedTrack, '投入済みの曲が無い');
+      assert.strictEqual(s.preview[0].id, s.queuedTrack.id, '先頭が投入済みの曲ではない: ' + s.preview[0].name);
+      assert.strictEqual(s.preview[0].queued, true);
+      assert.strictEqual(s.preview[0].uri, player.queue[0], 'Spotifyの実際のキューと食い違っている');
+    });
+
     await step('Spotifyの応答が原因のエラーが画面に出ていない', async () => {
       const s = await (await api('/api/state')).json();
       assert.ok(!s.pollError, 'エラー表示: ' + s.pollError);

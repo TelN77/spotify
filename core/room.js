@@ -38,7 +38,7 @@ const MAX_ENQUEUE_PER_TRACK = 2;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.3';
+const APP_VERSION = '2026-12-16.4';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -507,16 +507,21 @@ class JamRoom {
   }
 
   computePreview(count = 20) {
-    const list = this.pending.map((t) => ({ ...t }));
-    const lastMap = { ...this.userLastPlayedAt };
     const qt = this.queuedTrack;
+    const out = [];
+    let plShown = 0;
+    // Spotifyのキューに投入済みの曲は確実に次に流れるので、リクエストでもプレイリストの曲でも先頭に出す
+    if (qt) {
+      out.push({ ...qt, queued: true });
+      if (qt.source === 'playlist') plShown++;
+    }
+    const list = this.pending.filter((t) => !(qt && t.id === qt.id)).map((t) => ({ ...t }));
+    const lastMap = { ...this.userLastPlayedAt };
     let lastBy = qt ? qt.addedBy : this.lastPlayedBy;
     if (qt && qt.addedBy) lastMap[qt.addedBy] = this.now();
-    const out = [];
     let clock = this.now();
     const fb = this.fallback;
     let plPointer = fb ? fb.pointer : 0;
-    let plShown = 0;
     while (out.length < count) {
       const req = pickFrom(list, lastBy, lastMap);
       if (req) {

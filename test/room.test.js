@@ -127,6 +127,30 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(/有効期限/.test(res.html));
   });
 
+  console.log('「次に再生」の表示');
+
+  const mk = (n, u, i) => ({ id: n, uri: 'spotify:track:' + n, name: n, addedBy: u, clientId: u, addedAt: i });
+  const label = (list) => list.map((t) => t.name + (t.queued ? '(投入済み)' : '')).join(',');
+
+  await test('投入済みのリクエストは、他の人の曲より先に「投入済み」で表示される', async () => {
+    const r = newRoom();
+    r.pending = [mk('A1', 'taro', 1), mk('B1', 'hana', 2), mk('A2', 'taro', 3)];
+    r.queuedTrack = { ...r.pending[0], source: 'request' };
+    assert.strictEqual(label(r.computePreview()), 'A1(投入済み),B1,A2');
+  });
+
+  await test('投入済みのプレイリストの曲も、消えずに先頭に「投入済み」で表示される', async () => {
+    const r = newRoom();
+    r.pending = [mk('A1', 'taro', 1)];
+    r.queuedTrack = { id: 'pl-x', uri: 'spotify:track:P1', name: 'P1', source: 'playlist', addedBy: null };
+    r.fallback = {
+      id: 'pl', name: 'PL', image: null, pointer: 1,
+      tracks: ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8'].map((n) => ({ uri: 'spotify:track:' + n, name: n })),
+    };
+    // プレイリストの曲は投入済みを含めて6曲まで
+    assert.strictEqual(label(r.computePreview()), 'P1(投入済み),A1,P2,P3,P4,P5,P6');
+  });
+
   console.log('Spotifyの応答');
 
   await test('操作系API(キュー追加など)がJSONでない文字列を返してもエラーにしない', async () => {
