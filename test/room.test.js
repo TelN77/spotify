@@ -351,6 +351,32 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(!('lastPlayedBy' in r.stateJson()));
   });
 
+  await test('Dashboardに未登録の友だちが連携しようとしたら、やることが分かる日本語の画面を出す', async () => {
+    const fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/api/token')) {
+        return new Response(JSON.stringify({ access_token: 'g', refresh_token: 'gr', expires_in: 3600, scope: '' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/me')) {
+        return new Response(
+          JSON.stringify({ error: { status: 403, message: 'The user is not registered for this application. Please check your settings on https://developer.spotify.com/dashboard.' } }),
+          { status: 403 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const r = newRoom({ fetch });
+    const login = await r.handle(req({ path: '/login', query: { role: 'guest', clientId: 'friend' } }));
+    const state = new URL(login.redirect).searchParams.get('state');
+    const res = await r.handle(req({ path: '/callback', query: { code: 'X', state } }));
+    assert.strictEqual(res.status, 403);
+    assert.ok(res.html.includes('まだ登録されていません'), res.html);
+    assert.ok(res.html.includes('メールアドレス'));
+    assert.ok(!res.html.includes('Spotify API 403'), '英語の生のエラーが出ている');
+    assert.strictEqual(r.authError, null, '友だちの失敗がホストのエラーとして残った');
+    assert.ok(!r.guests.friend);
+  });
+
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);
 })();

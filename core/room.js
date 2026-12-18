@@ -60,7 +60,7 @@ const LOCAL_SWITCH_MS = 2000;
 /** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
 const LOCAL_CHECK_MS = 8000;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-16.11';
+const APP_VERSION = '2026-12-18.1';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -308,6 +308,14 @@ const htmlPage = (status, message) => ({
     `<body style="font-family:sans-serif;background:#121212;color:#fff;padding:24px">${message}` +
     '<p><a href="/" style="color:#1db954">戻る</a></p></body>',
 });
+
+const GUEST_NOT_REGISTERED_HTML =
+  '<h2>このSpotifyアカウントは、まだ登録されていません</h2>' +
+  '<p>お気に入りやプレイリストから選ぶには、ホストに登録してもらう必要があります。</p>' +
+  '<p>ホストに、<b>連携したいSpotifyアカウントのメールアドレス</b>を伝えてください。</p>' +
+  '<p style="color:#b3b3b3">※ 登録が済むまでも、「検索」タブからのリクエストは使えます。</p>' +
+  '<p style="color:#b3b3b3;font-size:0.85em">ホストの方へ: Spotify for Developers の Dashboard → このアプリ → ' +
+  'User Management に、その人の名前とメールアドレスを追加してください(最大5人)。</p>';
 
 // ---------------------------------------------------------------------------
 // JamRoom 本体
@@ -1325,7 +1333,13 @@ class JamRoom {
       this.schedulePoll(500);
       return { status: 302, redirect: '/' };
     } catch (e) {
-      this.authError = String(e.message || e);
+      const msg = String(e.message || e);
+      if (st && st.role === 'guest') {
+        // 審査前(Development mode)のSpotifyアプリは、Dashboardに登録された人しか連携できない
+        if (/not registered/i.test(msg)) return htmlPage(403, GUEST_NOT_REGISTERED_HTML);
+        return htmlPage(500, 'Spotifyとの連携に失敗しました: ' + escapeHtml(msg));
+      }
+      this.authError = msg;
       this.persist();
       return htmlPage(500, 'ログインに失敗しました: ' + escapeHtml(this.authError));
     }
