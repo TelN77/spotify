@@ -377,6 +377,133 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(!r.guests.friend);
   });
 
+  console.log('ホスト画面(参加者・登録のお願い)');
+
+  // 偽のSpotify: ログインに使ったコードごとに別のアカウントになる
+  const accounts = { HOSTCODE: { id: 'host-id', display_name: 'ホスト' }, TARO: { id: 'taro-id', display_name: 'Taro' }, EVIL: { id: 'evil-id', display_name: 'Evil' } };
+  const fakeSpotify = () => {
+    let lastCode = null;
+    const tokenOf = {};
+    return async (url, opts = {}) => {
+      const u = String(url);
+      if (u.endsWith('/api/token')) {
+        const code = new URLSearchParams(opts.body).get('code');
+        lastCode = code;
+        tokenOf['tok-' + code] = code;
+        return new Response(JSON.stringify({ access_token: 'tok-' + code, refresh_token: 'r-' + code, expires_in: 3600, scope: 'user-library-modify' }), { status: 200 });
+      }
+      if (u.endsWith('/v1/me')) {
+        const tok = String((opts.headers || {}).Authorization || '').replace('Bearer ', '');
+        return new Response(JSON.stringify(accounts[tokenOf[tok] || lastCode]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+  };
+  const loginAs = async (r, code, query) => {
+    const login = await r.handle(req({ path: '/login', query }));
+    const state = new URL(login.redirect).searchParams.get('state');
+    return r.handle(req({ path: '/callback', query: { code, state } }));
+  };
+
+  await test('参加者一覧: 名前・Spotify連携・リクエスト数・今開いているかが分かる', async () => {
+    let now = 1_000_000;
+    const r = newRoom({ fetch: fakeSpotify(), now: () => now });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-phone' });
+    await loginAs(r, 'TARO', { role: 'guest', clientId: 'taro-phone' });
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'たろう', clientId: 'taro-phone' } }));
+    await r.handle(req({ method: 'POST', path: '/api/name', body: { name: 'はな', clientId: 'hana-phone' } }));
+    r.streamOpened('taro-phone');
+    now += 5 * 60 * 1000; // 5分後: はなは画面を閉じた(アクセスなし)、たろうはライブ配信がつながったまま
+    const res = await r.handle(req({ path: '/api/host/members', query: { clientId: 'host-phone' } }));
+    const list = res.json.members;
+    const taro = list.find((m) => m.name === 'たろう');
+    const hana = list.find((m) => m.name === 'はな');
+    assert.ok(taro && taro.online && taro.spotify === 'Taro' && taro.pending === 1, JSON.stringify(taro));
+    assert.ok(hana && !hana.online && !hana.spotify, JSON.stringify(hana));
+    const firstOffline = list.findIndex((m) => !m.online);
+    assert.ok(firstOffline > 0 && list.slice(firstOffline).every((m) => !m.online), '今開いている人が上に来ていない');
+    assert.ok(list.find((m) => m.key === ownerKey('host-phone')).host, 'ホストの端末に印がない');
+    assert.ok(!JSON.stringify(res.json).includes('taro-phone'), '端末の秘密のIDが漏れている');
+    assert.ok(!JSON.stringify(res.json).includes('taro-id'), 'SpotifyのユーザーIDが漏れている');
+    r.streamClosed('taro-phone');
+    const after = (await r.handle(req({ path: '/api/host/members', query: { clientId: 'host-phone' } }))).json.members;
+    assert.ok(!after.find((m) => m.name === 'たろう').online, '画面を閉じても「開いている」のまま');
+  });
+
+  await test('登録のお願い: メールアドレスはホストの端末にだけ見え、連携できたら消える', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-phone' });
+    let res = await r.handle(req({ method: 'POST', path: '/api/register-request', body: { clientId: 'taro-phone', email: 'あいう' } }));
+    assert.strictEqual(res.status, 400);
+    res = await r.handle(req({ method: 'POST', path: '/api/register-request', body: { clientId: 'taro-phone', email: ' taro@example.com ', name: 'たろう' } }));
+    assert.strictEqual(res.status, 200);
+    const me = await r.handle(req({ path: '/api/me', query: { clientId: 'taro-phone' } }));
+    assert.strictEqual(me.json.regRequested, true);
+
+    const forHost = (await r.handle(req({ path: '/api/host/members', query: { clientId: 'host-phone' } }))).json;
+    assert.strictEqual(forHost.isHostDevice, true);
+    assert.strictEqual(forHost.requests[0].email, 'taro@example.com');
+    assert.strictEqual(forHost.requests[0].name, 'たろう');
+    const forOther = (await r.handle(req({ path: '/api/host/members', query: { clientId: 'hana-phone' } }))).json;
+    assert.strictEqual(forOther.isHostDevice, false);
+    assert.strictEqual(forOther.requests.length, 1);
+    assert.ok(!JSON.stringify(forOther).includes('taro@example.com'), 'ホスト以外にメールアドレスが見えている');
+    assert.strictEqual(JSON.stringify(r.stateJson()).includes('taro@example.com'), false, '全員に配る状態にメールアドレスが入っている');
+
+    // ホスト以外は「登録した」を押せない
+    res = await r.handle(req({ method: 'POST', path: '/api/host/register-done', body: { clientId: 'hana-phone', key: forHost.requests[0].key } }));
+    assert.strictEqual(res.status, 403);
+
+    // 保存→復元しても残る
+    const b = newRoom({ fetch: fakeSpotify() });
+    b.restore(JSON.parse(JSON.stringify(r.snapshot())));
+    b.hostProfile = r.hostProfile;
+    b.tokens = r.tokens;
+    assert.strictEqual((await b.handle(req({ path: '/api/host/members', query: { clientId: 'host-phone' } }))).json.requests[0].email, 'taro@example.com');
+
+    // 友だちが連携できたら、お願いは消える
+    await loginAs(r, 'TARO', { role: 'guest', clientId: 'taro-phone' });
+    assert.strictEqual((await r.handle(req({ path: '/api/host/members', query: { clientId: 'host-phone' } }))).json.requests.length, 0);
+  });
+
+  await test('ホストは「登録した」で消せる。連携を解除すると、ホストの端末の扱いも消える', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-phone' });
+    await r.handle(req({ method: 'POST', path: '/api/register-request', body: { clientId: 'taro-phone', email: 'taro@example.com' } }));
+    const key = ownerKey('taro-phone');
+    let res = await r.handle(req({ method: 'POST', path: '/api/host/register-done', body: { clientId: 'host-phone', key } }));
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(Object.keys(r.regRequests).length, 0);
+    await r.handle(req({ method: 'POST', path: '/api/host/disconnect' }));
+    assert.strictEqual(r.isHostDevice('host-phone'), false);
+  });
+
+  await test('「ホストとして確認」で別の人のアカウントでログインしても、ホストは差し替わらない', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-pc' });
+    const before = r.tokens.access_token;
+    let res = await loginAs(r, 'EVIL', { verify: '1', clientId: 'evil-phone' });
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(r.tokens.access_token, before, 'ホストのログイン情報が差し替わった');
+    assert.strictEqual(r.isHostDevice('evil-phone'), false);
+    // 本物のホストのアカウントなら、その端末がホストの端末になる
+    res = await loginAs(r, 'HOSTCODE', { verify: '1', clientId: 'host-phone' });
+    assert.strictEqual(res.status, 302);
+    assert.strictEqual(r.isHostDevice('host-phone'), true);
+    assert.strictEqual(r.isHostDevice('host-pc'), true);
+  });
+
+  await test('ゲストのログアウトで、その端末のSpotify連携だけが消える', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'TARO', { role: 'guest', clientId: 'taro-phone' });
+    r.guests.other = { access_token: 'x', name: 'Other' };
+    const res = await r.handle(req({ method: 'POST', path: '/api/me/disconnect', body: { clientId: 'taro-phone' } }));
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual((await r.handle(req({ path: '/api/me', query: { clientId: 'taro-phone' } }))).json.connected, false);
+    assert.ok(r.guests.other, '他の人の連携まで消えた');
+    assert.ok(!r.snapshot().guests['taro-phone'], '保存にログイン情報が残っている');
+  });
+
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);
 })();

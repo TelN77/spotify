@@ -29,6 +29,10 @@ export default {
       const stub = env.ROOM.get(env.ROOM.idFromName('main'));
       return stub.fetch(request);
     }
+    // ホスト画面(同じ画面のホスト用の表示)
+    if (url.pathname === '/host' || url.pathname === '/host/') {
+      return Response.redirect(new URL('/#host', url).toString(), 302);
+    }
     // 静的ファイルに無いパスはトップページへ
     return Response.redirect(new URL('/', url).toString(), 302);
   },
@@ -80,8 +84,10 @@ export class JamRoomDO {
         return Response.json({ error: '合言葉が違います', needCode: true }, { status: 401 });
       }
       await this.ensureAlarm();
-      return this.openEventStream();
+      return this.openEventStream(url.searchParams.get('clientId'));
     }
+    // 参加者一覧を出す前に、閉じられた画面のライブ配信を見つけて外す(「今開いている人」を正確にする)
+    if (url.pathname === '/api/host/members') this.pingAll();
 
     let body = {};
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -158,11 +164,14 @@ export class JamRoomDO {
   // SSE(状態のライブ配信)
   // -------------------------------------------------------------------------
 
-  openEventStream() {
+  openEventStream(cid) {
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
-    const client = { writer };
+    const client = { writer, cid: cid ? String(cid).slice(0, 100) : null };
     this.sse.add(client);
+    this.room.streamOpened(client.cid);
+    // 画面が閉じられると配信が打ち切られる
+    writer.closed.catch(() => this.drop(client));
     this.send(client, this.frame());
     return new Response(readable, {
       headers: {
@@ -180,8 +189,18 @@ export class JamRoomDO {
   send(client, bytes) {
     client.writer.write(bytes).catch(() => {
       // 画面が閉じられた
-      this.sse.delete(client);
+      this.drop(client);
     });
+  }
+
+  drop(client) {
+    if (!this.sse.delete(client)) return; // すでに外してある
+    this.room.streamClosed(client.cid);
+  }
+
+  pingAll() {
+    const bytes = this.encoder.encode(': ping\n\n');
+    for (const client of this.sse) this.send(client, bytes);
   }
 
   broadcast() {

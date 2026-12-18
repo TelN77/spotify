@@ -151,8 +151,12 @@ function renderMe() {
   if (r) r.addEventListener('click', (e) => { e.preventDefault(); showNameModal(); });
 }
 
+/** ホスト画面を表示中か(同じページを #host で切り替える) */
+const isHostView = () => location.hash === '#host';
+
 if (!myName) {
-  showNameModal();
+  // ホスト画面は見るだけなので名前は聞かない(みんなの画面に移ったときに聞く)
+  if (!isHostView()) showNameModal();
 } else {
   // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
   registerName(myName).then((error) => {
@@ -180,28 +184,114 @@ async function loadGuestStatus() {
 const guestLoginUrl = () => withCode('/login?role=guest&clientId=' + clientId);
 
 function connectHtml() {
+  const hint = guest.regRequested
+    ? `<div class="muted reg-hint">✅ ホストに登録をお願い済みです。ホストが登録したら、上の「Spotifyと連携する」をもう一度押してください。</div>`
+    : `<div class="muted reg-hint">「登録されていません」と出た人は、ホストに登録してもらう必要があります。<br>
+        <button class="btn btn-small" data-open-register>📩 メールアドレスを送って登録をお願いする</button></div>`;
   return `
     <p class="muted">自分のSpotifyアカウントと連携すると、お気に入りや自分のプレイリストから曲を選べます。</p>
-    <a class="btn btn-primary" href="${esc(guestLoginUrl())}">Spotifyと連携する</a>`;
+    <a class="btn btn-primary" href="${esc(guestLoginUrl())}">Spotifyと連携する</a>
+    ${hint}`;
+}
+
+function connectedHtml() {
+  return `<div class="connected-bar">
+      <span>🎧 <b>${esc(guest.name || 'Spotify')}</b> で連携中</span>
+      <button class="btn btn-small" data-guest-logout>ログアウト</button>
+    </div>`;
 }
 
 function renderConnectAreas() {
   for (const id of ['liked-connect', 'pl-connect']) {
     const el = $(id);
-    if (guest.connected) {
-      el.classList.add('hidden');
-      el.innerHTML = '';
-    } else {
-      el.classList.remove('hidden');
-      el.innerHTML = connectHtml();
-    }
+    el.classList.remove('hidden');
+    el.classList.toggle('connect-area', !guest.connected);
+    el.innerHTML = guest.connected ? connectedHtml() : connectHtml();
   }
 }
+
+// ---- ゲストのログアウト(この端末のSpotify連携を解除する) ----
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-guest-logout]');
+  if (!btn) return;
+  if (!confirm('Spotifyからログアウトしますか？\n\nお気に入り・プレイリストから選べなくなります（リクエストした曲はそのままです）。別のアカウントで連携し直すこともできます。')) return;
+  btn.disabled = true;
+  try {
+    await jsonFetch('/api/me/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId }),
+    });
+  } catch (err) {
+    btn.disabled = false;
+    return alert(err.message);
+  }
+  guest = { connected: false, name: null, regRequested: guest.regRequested };
+  // 自分のライブラリから読み込んだ一覧と、お気に入りの印を消す
+  likedLoaded = false;
+  likedTracks = [];
+  playlistsLoaded = false;
+  guestPicker = null;
+  currentPlaylist = null;
+  $('liked-list').innerHTML = '';
+  $('liked-more').classList.add('hidden');
+  $('pl-list').innerHTML = '';
+  $('pl-more').classList.add('hidden');
+  $('pl-back-row').classList.add('hidden');
+  $('pl-tools').classList.add('hidden');
+  savedMap.clear();
+  renderConnectAreas();
+  render();
+});
+
+// ---- Dashboardへの登録のお願い(メールアドレスをホストに送る) ----
+
+function showRegisterModal(error) {
+  $('register-modal').classList.remove('hidden');
+  $('register-error').textContent = error || '';
+  $('register-error').classList.toggle('hidden', !error);
+  $('register-input').focus();
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-open-register]')) showRegisterModal();
+});
+$('register-cancel').addEventListener('click', () => $('register-modal').classList.add('hidden'));
+$('register-send').addEventListener('click', async () => {
+  const email = $('register-input').value.trim();
+  if (!email) return showRegisterModal('メールアドレスを入れてください');
+  $('register-send').disabled = true;
+  try {
+    await jsonFetch('/api/register-request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, email, name: myName }),
+    });
+  } catch (err) {
+    $('register-send').disabled = false;
+    return showRegisterModal(err.message);
+  }
+  $('register-send').disabled = false;
+  $('register-modal').classList.add('hidden');
+  $('register-input').value = '';
+  guest.regRequested = true;
+  renderConnectAreas();
+  alert('ホストに送りました！\nホストが登録したら、「Spotifyと連携する」をもう一度押してください。');
+});
+$('register-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('register-send').click();
+});
 
 loadGuestStatus();
 // OAuthから戻ってきた直後
 if (location.hash === '#connected') {
   history.replaceState(null, '', '/');
+}
+// 「登録されていません」の画面から来た
+if (location.hash === '#register') {
+  history.replaceState(null, '', '/');
+  showRegisterModal();
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +322,7 @@ async function connect() {
     es = null;
   }
   try {
-    applyState(await jsonFetch('/api/state'));
+    applyState(await jsonFetch('/api/state?clientId=' + clientId));
     lastMessageAt = Date.now();
   } catch {
     connecting = false;
@@ -240,7 +330,7 @@ async function connect() {
     return;
   }
   connecting = false;
-  const source = new EventSource(withCode('/api/events'));
+  const source = new EventSource(withCode('/api/events?clientId=' + clientId));
   es = source;
   let gotMessage = false;
   const fallbackTimer = setTimeout(() => {
@@ -282,7 +372,7 @@ function startPolling() {
   if (pollTimer) return;
   pollTimer = setInterval(async () => {
     try {
-      applyState(await jsonFetch('/api/state'));
+      applyState(await jsonFetch('/api/state?clientId=' + clientId));
     } catch { /* 次回に再試行 */ }
   }, 3000);
 }
@@ -430,7 +520,7 @@ function renderState() {
   if (!state.authorized) {
     // 連携を解除した直後は、そのお知らせを優先して出す
     banner.textContent =
-      state.notice || 'ホストのSpotifyが連携されていません。「ホスト設定」からホストがログインしてください。';
+      state.notice || 'ホストのSpotifyが連携されていません。「ホスト画面」からホストがログインしてください。';
     banner.classList.remove('hidden');
   } else if (state.pollError) {
     banner.textContent = 'Spotifyとの通信でエラー: ' + state.pollError;
@@ -503,7 +593,7 @@ function renderState() {
       <button id="host-disconnect" class="btn btn-wide" style="margin-top:8px">🔌 ホストの連携を解除する</button>
       <div class="muted" style="margin-top:6px;font-size:0.75rem">解除すると、このアプリはSpotifyを操作しなくなり、Spotifyアプリで自由に曲順を変えられます。リクエストは残り、もう一度ログインすると続きから再開します。</div>`;
   } else {
-    authHtml = `<a class="btn btn-primary" href="${esc(withCode('/login'))}">Spotifyでログイン（ホストのみ）</a>
+    authHtml = `<a class="btn btn-primary" href="${esc(withCode('/login?clientId=' + clientId))}">Spotifyでログイン（ホストのみ）</a>
       <div class="muted" style="margin-top:8px">${
         location.protocol === 'https:'
           ? '※ 音楽を流すSpotifyアカウントの持ち主（ホスト）だけが押してください'
@@ -913,11 +1003,6 @@ $('history-toggle').addEventListener('click', () => {
   setHistoryOpen($('history-body').classList.contains('hidden'));
 });
 
-$('host-toggle').addEventListener('click', () => {
-  $('host-body').classList.toggle('hidden');
-  $('host-toggle').querySelector('.chev').classList.toggle('open');
-});
-
 function closeHostPlaylists() {
   $('host-pl-list').innerHTML = '';
   $('host-pl-tools').classList.add('hidden');
@@ -993,7 +1078,7 @@ $('auth-area').addEventListener('click', async (e) => {
   btn.disabled = true;
   try {
     await jsonFetch('/api/host/disconnect', { method: 'POST' });
-    applyState(await jsonFetch('/api/state'));
+    applyState(await jsonFetch('/api/state?clientId=' + clientId));
   } catch (err) {
     alert(err.message);
     btn.disabled = false;
@@ -1008,3 +1093,165 @@ $('skip-btn').addEventListener('click', async () => {
     alert(e.message);
   }
 });
+
+// ---------------------------------------------------------------------------
+// ホスト画面(同じページを #host で切り替える): 参加者一覧・登録のお願い
+// ---------------------------------------------------------------------------
+
+function applyView() {
+  const host = isHostView();
+  document.body.classList.toggle('view-host', host);
+  $('app-title').textContent = host ? '⚙️ ホスト画面' : '🎵 Jam Queue Manager';
+  document.title = host ? 'ホスト画面 - Jam Queue Manager' : 'Jam Queue Manager';
+  if (host) loadMembers();
+  else if (!myName) showNameModal();
+  if (state) render();
+}
+window.addEventListener('hashchange', () => {
+  applyView();
+  window.scrollTo(0, 0);
+});
+
+function agoLabel(at, now) {
+  if (!at) return '';
+  const min = Math.floor((now - at) / 60000);
+  if (min < 1) return 'さっき';
+  if (min < 60) return `${min}分前`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h}時間前`;
+  return `${Math.floor(h / 24)}日前`;
+}
+
+function memberRow(m, now) {
+  const tags = [];
+  if (m.key === myOwner) tags.push('<span class="tag mine">あなた</span>');
+  if (m.host) tags.push('<span class="tag host">ホスト</span>');
+  if (m.regRequested) tags.push('<span class="tag wait">登録待ち</span>');
+  const sub = [];
+  sub.push(m.spotify ? `🎧 ${esc(m.spotify)}` : m.host ? '🎵 ホストとしてSpotifyにログイン中' : 'Spotify連携なし');
+  if (m.pending) sub.push(`リクエスト待ち ${m.pending}曲`);
+  if (m.played) sub.push(`最近流れた ${m.played}曲`);
+  return `<li>
+    <span class="m-dot${m.online ? ' on' : ''}"></span>
+    <div class="m-main">
+      <div class="m-name">${esc(m.name || (m.host ? 'ホスト' : '（名前未設定）'))}</div>
+      <div class="m-sub">${sub.join('・')}</div>
+    </div>
+    ${tags.join('')}
+    <span class="m-when${m.online ? ' on' : ''}">${m.online ? '開いている' : esc(agoLabel(m.lastSeen, now))}</span>
+  </li>`;
+}
+
+function regRequestsHtml(r) {
+  if (!r.requests.length) return '';
+  const rows = r.requests
+    .map((q) => {
+      const who = `<div class="reg-name">${esc(q.name || '（名前未設定）')}</div>`;
+      if (!r.isHostDevice) return `<div class="reg-row">${who}</div>`;
+      return `<div class="reg-row">${who}
+        <span class="reg-email">${esc(q.email)}</span>
+        <button class="btn btn-small" data-copy-email="${esc(q.email)}">コピー</button>
+        <button class="btn btn-small btn-primary" data-reg-done="${esc(q.key)}">登録した</button>
+      </div>`;
+    })
+    .join('');
+  const guide = r.isHostDevice
+    ? `<ol>
+        <li><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Dashboard ↗</a> を開いて、このアプリを選ぶ</li>
+        <li>「User Management」に名前とメールアドレスを追加する（最大5人）</li>
+        <li>下の「登録した」を押す。友だちには「Spotifyと連携する」をもう一度押してもらう</li>
+      </ol>`
+    : `<p class="muted small-note">メールアドレスは、ホストとしてログインした端末でだけ見られます。</p>
+      <a class="btn btn-small" href="${esc(withCode('/login?verify=1&clientId=' + clientId))}">この端末でホストとして確認する</a>
+      <p class="muted small-note">（今音楽を流しているホストのSpotifyアカウントでログインしたときだけ、見られるようになります）</p>`;
+  return `<div class="reg-box">
+      <h3>📩 Spotifyへの登録のお願い（${r.requests.length}人）</h3>
+      ${guide}
+      ${rows}
+    </div>`;
+}
+
+let lastMembersHtml = '';
+function renderMembers(r) {
+  const online = r.members.filter((m) => m.online).length;
+  const linked = r.members.filter((m) => m.spotify).length;
+  $('members-count').textContent = `（今開いている ${online}人・Spotify連携 ${linked}人）`;
+  const html =
+    regRequestsHtml(r) +
+    '\u0000' +
+    (r.members.length
+      ? r.members.map((m) => memberRow(m, r.now)).join('')
+      : '<li class="muted">まだ誰もいません</li>');
+  // 中身が変わったときだけ描き直す(押している最中にボタンが消えないように)
+  if (html === lastMembersHtml) return;
+  lastMembersHtml = html;
+  const [reg, list] = html.split('\u0000');
+  $('reg-requests').innerHTML = reg;
+  $('members').innerHTML = list;
+}
+
+let membersLoading = false;
+async function loadMembers() {
+  if (!isHostView() || membersLoading) return;
+  membersLoading = true;
+  try {
+    renderMembers(await jsonFetch('/api/host/members?clientId=' + clientId));
+  } catch { /* 次回に再試行 */ }
+  membersLoading = false;
+}
+setInterval(() => {
+  if (isHostView() && document.visibilityState === 'visible') loadMembers();
+}, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') loadMembers();
+});
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // http(PC版)では使えないことがあるので、昔ながらの方法でコピーする
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch { /* 失敗 */ }
+    ta.remove();
+    return ok;
+  }
+}
+
+$('reg-requests').addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('[data-copy-email]');
+  if (copyBtn) {
+    const ok = await copyText(copyBtn.dataset.copyEmail);
+    copyBtn.textContent = ok ? 'コピーしました' : 'コピーできませんでした';
+    setTimeout(() => (copyBtn.textContent = 'コピー'), 1500);
+    return;
+  }
+  const doneBtn = e.target.closest('[data-reg-done]');
+  if (doneBtn) {
+    doneBtn.disabled = true;
+    try {
+      await jsonFetch('/api/host/register-done', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId, key: doneBtn.dataset.regDone }),
+      });
+      lastMembersHtml = '';
+      loadMembers();
+    } catch (err) {
+      doneBtn.disabled = false;
+      alert(err.message);
+    }
+  }
+});
+
+// 最初の表示(この行より上の準備がすべて済んでから)
+applyView();

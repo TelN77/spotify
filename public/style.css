@@ -238,3 +238,57 @@ input:focus { outline: 1px solid var(--green); }
 .btn-icon:disabled { opacity: 0.5; }
 .np-actions { display: flex; gap: 4px; margin-top: 8px; }
 .np-actions .btn-icon { margin-left: 0; }
+
+/* みんなの画面 / ホスト画面の切り替え(同じページの表示を切り替える) */
+body.view-host .guest-only,
+body:not(.view-host) .host-only { display: none !important; }
+.view-link { color: var(--green); font-size: 0.85rem; text-decoration: none; white-space: nowrap; }
+.host-link { display: block; text-align: center; text-decoration: none; margin-top: 0; }
+.small-note { font-size: 0.75rem; margin-top: 6px; }
+input[type="email"] {
+  background: var(--card2); border: 1px solid #3a3a3a; border-radius: 10px;
+  color: var(--text); padding: 10px 12px; font-size: 16px; width: 100%;
+}
+.btn-small { padding: 6px 12px; font-size: 0.8rem; flex-shrink: 0; }
+
+/* 参加者一覧(ホスト画面) */
+.member-list { list-style: none; }
+.member-list li {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 4px; border-bottom: 1px solid #2c2c2c;
+}
+.member-list li:last-child { border-bottom: none; }
+.m-dot { width: 10px; height: 10px; border-radius: 50%; background: #4a4a4a; flex-shrink: 0; }
+.m-dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.m-main { flex: 1; min-width: 0; }
+.m-name { font-size: 0.92rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-sub { font-size: 0.75rem; color: var(--muted); }
+.m-when { font-size: 0.72rem; color: var(--muted); flex-shrink: 0; text-align: right; }
+.m-when.on { color: var(--green); }
+.tag.host { background: #3a2d10; color: #f5c542; }
+.tag.wait { background: #3d2330; color: #f19ac0; }
+
+/* Dashboardへの登録のお願い(ホスト画面) */
+.reg-box {
+  background: #191919; border: 1px solid #5a3550; border-radius: 10px;
+  padding: 10px 12px; margin-bottom: 12px; font-size: 0.85rem;
+}
+.reg-box h3 { font-size: 0.9rem; margin-bottom: 6px; color: #f19ac0; }
+.reg-box ol { margin: 4px 0 8px 18px; color: var(--muted); font-size: 0.78rem; line-height: 1.6; }
+.reg-box a { color: var(--green); }
+.reg-box a.btn { display: inline-block; margin-top: 8px; color: var(--text); text-decoration: none; }
+.reg-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  padding: 8px 0; border-top: 1px solid #2c2c2c;
+}
+.reg-name { font-weight: 600; flex: 1 1 100%; }
+.reg-email { font-family: ui-monospace, Menlo, monospace; font-size: 0.82rem; word-break: break-all; flex: 1 1 150px; }
+
+/* ゲストのSpotify連携中の表示 */
+.connected-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 0.82rem; color: var(--muted); margin-bottom: 8px;
+}
+.connected-bar b { color: var(--text); }
+.reg-hint { margin-top: 12px; font-size: 0.78rem; }
+.reg-hint .btn { margin-top: 6px; }

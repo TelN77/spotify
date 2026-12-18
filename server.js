@@ -106,8 +106,16 @@ app.get('/api/events', (req, res) => {
   });
   res.write(`data: ${JSON.stringify(room.stateJson())}\n\n`);
   sseClients.add(res);
-  req.on('close', () => sseClients.delete(res));
+  const cid = req.query.clientId ? String(req.query.clientId).slice(0, 100) : null;
+  room.streamOpened(cid);
+  req.on('close', () => {
+    sseClients.delete(res);
+    room.streamClosed(cid);
+  });
 });
+
+// ホスト画面(同じ画面のホスト用の表示)
+app.get(['/host', '/host/'], (req, res) => res.redirect('/#host'));
 
 app.all(['/login', '/callback', '/api/*'], async (req, res) => {
   const r = await room.handle({

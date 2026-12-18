@@ -59,8 +59,14 @@ const MAX_MEMBERS = 500;
 const LOCAL_SWITCH_MS = 2000;
 /** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
 const LOCAL_CHECK_MS = 8000;
+/** 最後のアクセスからこの時間内なら「今アプリを開いている」とみなす(ライブ配信が使えない端末用) */
+const ONLINE_MS = 40 * 1000;
+/** 友だちから届いた「Dashboardに登録して」のお願い(メールアドレス)の保存期間と上限 */
+const REG_REQUEST_TTL_MS = 14 * 24 * 3600 * 1000;
+const MAX_REG_REQUESTS = 30;
+const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-18.1';
+const APP_VERSION = '2026-12-18.2';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -312,10 +318,15 @@ const htmlPage = (status, message) => ({
 const GUEST_NOT_REGISTERED_HTML =
   '<h2>このSpotifyアカウントは、まだ登録されていません</h2>' +
   '<p>お気に入りやプレイリストから選ぶには、ホストに登録してもらう必要があります。</p>' +
-  '<p>ホストに、<b>連携したいSpotifyアカウントのメールアドレス</b>を伝えてください。</p>' +
-  '<p style="color:#b3b3b3">※ 登録が済むまでも、「検索」タブからのリクエストは使えます。</p>' +
-  '<p style="color:#b3b3b3;font-size:0.85em">ホストの方へ: Spotify for Developers の Dashboard → このアプリ → ' +
-  'User Management に、その人の名前とメールアドレスを追加してください(最大5人)。</p>';
+  '<p><a href="/#register" style="display:inline-block;background:#1db954;color:#000;font-weight:bold;' +
+  'padding:10px 18px;border-radius:999px;text-decoration:none">メールアドレスを送って登録をお願いする</a></p>' +
+  '<p style="color:#b3b3b3">連携したいSpotifyアカウントのメールアドレスを入れると、ホストの画面に届きます。</p>' +
+  '<p style="color:#b3b3b3">※ 登録が済むまでも、「検索」タブからのリクエストは使えます。</p>';
+
+const HOST_VERIFY_FAILED_HTML =
+  '<h2>ホストのSpotifyアカウントではありませんでした</h2>' +
+  '<p>今音楽を流しているホストのアカウントでログインしたときだけ、この端末をホストの端末にできます。</p>' +
+  '<p style="color:#b3b3b3">今のホストの設定は変わっていません。</p>';
 
 // ---------------------------------------------------------------------------
 // JamRoom 本体
@@ -350,6 +361,10 @@ class JamRoom {
     this.fallback = null; // { id, name, image, tracks, pointer }
     this.oauthStates = {}; // state → { role, clientId, redirectUri, ts }
     this.members = {}; // 名前の登録 ownerKey(端末) → { name, at }(同じ名前を別の人が使えないように)
+    /** Dashboardへの登録のお願い ownerKey(端末) → { email, name, at }(メールアドレスはホストの端末にだけ見せる) */
+    this.regRequests = {};
+    /** ホストとしてSpotifyにログインした端末(ownerKey の一覧)。メールアドレスを見られるのはこの端末だけ */
+    this.hostDevices = [];
 
     // ---- 保存しない状態 ----
     this.hostProfile = null;
@@ -384,6 +399,8 @@ class JamRoom {
     this.pollAgain = false;
     /** 再生の確認の途中でホストの連携が解除された(確認が終わったら再生状態を消し直す) */
     this.disconnectedDuringPoll = false;
+    /** アプリを開いている端末 ownerKey → { open: ライブ配信の接続数, lastSeen: 最後のアクセス時刻 } */
+    this.presence = new Map();
     /** 保存すべき変更があるか(クラウド版はこれを見て保存する) */
     this.dirty = false;
   }
@@ -418,6 +435,8 @@ class JamRoom {
       },
       oauthStates: this.oauthStates,
       members: this.members,
+      regRequests: this.regRequests,
+      hostDevices: this.hostDevices,
     };
   }
 
@@ -446,6 +465,8 @@ class JamRoom {
     this.history = Array.isArray(q.history) ? q.history : [];
     this.oauthStates = snap.oauthStates || {};
     this.members = snap.members && typeof snap.members === 'object' ? snap.members : {};
+    this.regRequests = snap.regRequests && typeof snap.regRequests === 'object' ? snap.regRequests : {};
+    this.hostDevices = Array.isArray(snap.hostDevices) ? snap.hostDevices : [];
   }
 
   pruneOauthStates() {
@@ -1254,6 +1275,10 @@ class JamRoom {
       return json({ error: '合言葉が違います', needCode: true }, 401);
     }
 
+    // 「今アプリを開いている人」の把握(端末の印だけ記録する)
+    const cid = body.clientId || query.clientId;
+    if (cid && path !== '/login') this.touchPresence(cid);
+
     try {
       if (path === '/login' && method === 'GET') return this.handleLogin(query, req.origin);
       if (path === '/api/state' && method === 'GET') return json(this.stateJson());
@@ -1273,6 +1298,9 @@ class JamRoom {
       if (m && method === 'POST') return this.moveRequest(decodeURIComponent(m[1]), body);
       if (path === '/api/host/playlists' && method === 'GET') return await this.hostPlaylists(query);
       if (path === '/api/host/disconnect' && method === 'POST') return this.hostDisconnect();
+      if (path === '/api/host/members' && method === 'GET') return this.hostMembers(query);
+      if (path === '/api/host/register-done' && method === 'POST') return this.registerDone(body);
+      if (path === '/api/register-request' && method === 'POST') return this.registerRequest(body);
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
       if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
@@ -1293,7 +1321,14 @@ class JamRoom {
     const state = crypto.randomUUID().replace(/-/g, '');
     const redirectUri = this.redirectUriFor(origin);
     this.pruneOauthStates();
-    this.oauthStates[state] = { role, clientId: query.clientId || null, redirectUri, ts: this.now() };
+    this.oauthStates[state] = {
+      role,
+      clientId: query.clientId ? String(query.clientId).slice(0, 100) : null,
+      // ホストが「この端末はホストの端末」と確かめるためだけのログイン(別の人のアカウントなら差し替えない)
+      verify: role === 'host' && query.verify === '1',
+      redirectUri,
+      ts: this.now(),
+    };
     this.persist();
     const params = new URLSearchParams({
       response_type: 'code',
@@ -1321,17 +1356,31 @@ class JamRoom {
       if (st.role === 'guest') {
         const me = await this.apiWith(t, '/me');
         this.guests[st.clientId] = { ...t, name: me.display_name || 'guest', id: me.id, scope: j.scope || '' };
+        // 連携できた = Dashboardへの登録が済んだので、登録のお願い(メールアドレス)は消す
+        delete this.regRequests[ownerKey(st.clientId)];
         this.persist();
         return { status: 302, redirect: '/#connected' };
+      }
+      if (st.verify && this.tokens) {
+        // 「この端末はホストの端末」の確認だけ。別の人のアカウントだったら、今のホストを差し替えない
+        await this.warmUp();
+        const me = await this.apiWith(t, '/me');
+        if (!this.hostProfile || me.id !== this.hostProfile.id) {
+          return htmlPage(403, HOST_VERIFY_FAILED_HTML);
+        }
+        this.addHostDevice(st.clientId);
+        this.persist();
+        return { status: 302, redirect: '/#host' };
       }
       this.tokens = t;
       this.authError = null;
       this.hostProfile = null;
       this.persist();
       await this.warmUp();
+      this.addHostDevice(st.clientId);
       this.onChange();
       this.schedulePoll(500);
-      return { status: 302, redirect: '/' };
+      return { status: 302, redirect: '/#host' };
     } catch (e) {
       const msg = String(e.message || e);
       if (st && st.role === 'guest') {
@@ -1354,6 +1403,7 @@ class JamRoom {
     if (!this.tokens) return json({ ok: true });
     this.tokens = null;
     this.authError = null;
+    this.hostDevices = [];
     this.resetHostRuntime();
     if (this.pollBusy) this.disconnectedDuringPoll = true;
     this.notice = {
@@ -1362,6 +1412,155 @@ class JamRoom {
     };
     this.persist();
     this.onChange();
+    return json({ ok: true });
+  }
+
+  // ---- 参加者の把握(ホスト画面) ----
+
+  presenceOf(cid) {
+    const key = ownerKey(String(cid).slice(0, 100));
+    let p = this.presence.get(key);
+    if (!p) {
+      if (this.presence.size >= MAX_MEMBERS) this.prunePresence();
+      p = { open: 0, lastReq: 0, lastSeen: 0 };
+      this.presence.set(key, p);
+    }
+    return p;
+  }
+
+  /** その端末がアプリにアクセスしたことを記録する(保存しない) */
+  touchPresence(cid) {
+    const p = this.presenceOf(cid);
+    p.lastReq = p.lastSeen = this.now();
+    return p;
+  }
+
+  /** ライブ配信がつながった・切れた(PC版・クラウド版の配信処理から呼ばれる) */
+  streamOpened(cid) {
+    if (cid) this.touchPresence(cid).open++;
+  }
+
+  streamClosed(cid) {
+    if (!cid) return;
+    const p = this.presenceOf(cid);
+    p.open = Math.max(0, p.open - 1);
+    p.lastSeen = this.now();
+    // 画面を閉じたら、すぐ「開いていない」にする(最後のアクセスからの猶予は使わない)
+    if (!p.open) p.lastReq = 0;
+  }
+
+  prunePresence() {
+    const now = this.now();
+    for (const [k, p] of this.presence) {
+      if (!p.open && now - p.lastSeen > NAME_HOLD_MS) this.presence.delete(k);
+    }
+    while (this.presence.size >= MAX_MEMBERS) this.presence.delete(this.presence.keys().next().value);
+  }
+
+  addHostDevice(cid) {
+    if (!cid || !this.hostProfile || !this.hostProfile.id) return;
+    const key = ownerKey(cid);
+    const hostId = this.hostProfile.id;
+    this.hostDevices = this.hostDevices.filter((d) => d && d.hostId === hostId && d.key !== key).slice(-9);
+    this.hostDevices.push({ key, hostId });
+  }
+
+  /** ホストの端末か(ホストとしてログインした端末、またはホスト本人のアカウントでゲスト連携した端末) */
+  isHostDevice(cid) {
+    if (!cid || !this.hostProfile || !this.hostProfile.id) return false;
+    const key = ownerKey(String(cid).slice(0, 100));
+    if (this.hostDevices.some((d) => d && d.key === key && d.hostId === this.hostProfile.id)) return true;
+    return this.isHostAccount(this.guests[String(cid)]);
+  }
+
+  pruneRegRequests() {
+    const now = this.now();
+    for (const [k, r] of Object.entries(this.regRequests)) {
+      if (!r || now - r.at > REG_REQUEST_TTL_MS) delete this.regRequests[k];
+    }
+  }
+
+  /** ホスト画面の参加者一覧。メールアドレスはホストの端末にだけ返す */
+  async hostMembers(query) {
+    if (this.tokens && !this.hostProfile) await this.warmUp();
+    const viewer = String(query.clientId || '');
+    const isHost = this.isHostDevice(viewer);
+    const now = this.now();
+    this.pruneRegRequests();
+    const rows = new Map();
+    const row = (key) => {
+      if (!rows.has(key)) {
+        rows.set(key, { key, name: null, spotify: null, host: false, online: false, lastSeen: 0, pending: 0, played: 0, regRequested: false });
+      }
+      return rows.get(key);
+    };
+    for (const [key, m] of Object.entries(this.members)) {
+      if (!m) continue;
+      const r = row(key);
+      r.name = m.name;
+      r.lastSeen = Math.max(r.lastSeen, m.at || 0);
+    }
+    for (const [cid, g] of Object.entries(this.guests)) {
+      if (!g) continue;
+      const r = row(ownerKey(cid));
+      r.spotify = g.name || 'Spotify';
+      if (this.isHostAccount(g)) r.host = true;
+    }
+    for (const t of this.pending) {
+      if (!t.clientId) continue;
+      const r = row(ownerKey(t.clientId));
+      r.pending++;
+      if (!r.name) r.name = t.addedBy;
+    }
+    for (const t of this.history) if (t.clientId) row(ownerKey(t.clientId)).played++;
+    for (const [key, p] of this.presence) {
+      const online = p.open > 0 || now - p.lastReq < ONLINE_MS;
+      // 名前も連携も無く、今も開いていない端末は出さない(一度ページを見ただけの人など)
+      if (!online && !rows.has(key)) continue;
+      const r = row(key);
+      r.online = online;
+      r.lastSeen = Math.max(r.lastSeen, p.lastSeen);
+    }
+    for (const key of Object.keys(this.regRequests)) row(key).regRequested = true;
+    if (this.hostProfile) {
+      for (const d of this.hostDevices) if (d && d.hostId === this.hostProfile.id && rows.has(d.key)) rows.get(d.key).host = true;
+    }
+    const members = [...rows.values()].sort(
+      (a, b) => Number(b.online) - Number(a.online) || b.lastSeen - a.lastSeen
+    );
+    const requests = Object.entries(this.regRequests)
+      .sort((a, b) => a[1].at - b[1].at)
+      .map(([key, r]) => ({ key, name: (this.members[key] && this.members[key].name) || r.name || null, at: r.at, email: isHost ? r.email : null }));
+    return json({ members, requests, isHostDevice: isHost, now });
+  }
+
+  /** 友だちが「Dashboardに登録してほしい」とメールアドレスを送る */
+  registerRequest(body) {
+    const cid = String(body.clientId || '').slice(0, 100);
+    if (!cid) return json({ error: 'clientId がありません' }, 400);
+    const email = String(body.email || '').trim();
+    if (email.length > 254 || !EMAIL_RE.test(email)) return json({ error: 'メールアドレスの形が正しくありません' }, 400);
+    this.pruneRegRequests();
+    const key = ownerKey(cid);
+    if (!this.regRequests[key] && Object.keys(this.regRequests).length >= MAX_REG_REQUESTS) {
+      return json({ error: '登録のお願いがいっぱいです。ホストに直接伝えてください' }, 429);
+    }
+    const name = (this.members[key] && this.members[key].name) || String(body.name || '').trim().slice(0, 40) || null;
+    this.regRequests[key] = { email, name, at: this.now() };
+    this.persist();
+    return json({ ok: true });
+  }
+
+  /** ホストが「Dashboardに登録した」を押した(または不要になった)お願いを消す */
+  registerDone(body) {
+    if (!this.isHostDevice(String(body.clientId || ''))) {
+      return json({ error: 'ホストの端末からだけ操作できます' }, 403);
+    }
+    const key = String(body.key || '');
+    if (this.regRequests[key]) {
+      delete this.regRequests[key];
+      this.persist();
+    }
     return json({ ok: true });
   }
 
@@ -1411,7 +1610,13 @@ class JamRoom {
 
   guestStatus(query) {
     const g = this.guestOf(query);
-    return json({ connected: !!g, name: g ? g.name : null, canSave: g ? this.guestCanSave(g) : false });
+    const cid = String(query.clientId || '').slice(0, 100);
+    return json({
+      connected: !!g,
+      name: g ? g.name : null,
+      canSave: g ? this.guestCanSave(g) : false,
+      regRequested: !!(cid && this.regRequests[ownerKey(cid)]),
+    });
   }
 
   /** お気に入りへの追加を許可されているか(古いバージョンで連携した人は不明 = null) */

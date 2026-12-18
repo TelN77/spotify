@@ -9,8 +9,9 @@
 </head>
 <body>
   <header>
-    <h1>🎵 Jam Queue Manager</h1>
-    <span id="me" class="me"></span>
+    <h1 id="app-title">🎵 Jam Queue Manager</h1>
+    <span id="me" class="me guest-only"></span>
+    <a href="#" class="view-link host-only">← みんなの画面</a>
   </header>
 
   <div id="banner" class="banner hidden"></div>
@@ -36,8 +37,16 @@
     </div>
   </section>
 
+  <!-- 参加者(ホスト画面だけ) -->
+  <section class="card host-only" id="members-card">
+    <h2>参加者 <span class="muted" id="members-count"></span></h2>
+    <div id="reg-requests"></div>
+    <ul id="members" class="member-list"></ul>
+    <div class="muted small-note">🟢 今アプリを開いている　🎧 Spotify連携中（お気に入り・プレイリストから選べる人）</div>
+  </section>
+
   <!-- 曲を探す -->
-  <section class="card">
+  <section class="card guest-only">
     <h2>曲をリクエスト</h2>
     <div class="tabs">
       <button class="tab active" data-tab="search">検索</button>
@@ -74,19 +83,10 @@
     <div class="drag-handle" id="list-resize">ドラッグで一覧の高さを変更</div>
   </section>
 
-  <!-- 履歴 -->
-  <section class="card">
-    <h2 class="collapsible" id="history-toggle">再生履歴 <span class="muted" id="history-count"></span> <span class="chev">▾</span></h2>
-    <div id="history-body" class="hidden">
-      <ul id="history" class="track-list"></ul>
-      <div id="history-empty" class="muted">まだ履歴はありません</div>
-    </div>
-  </section>
-
-  <!-- ホスト設定 -->
-  <section class="card" id="host-card">
-    <h2 class="collapsible" id="host-toggle">⚙️ ホスト設定 <span class="chev">▾</span></h2>
-    <div id="host-body" class="hidden">
+  <!-- ホスト設定(ホスト画面だけ) -->
+  <section class="card host-only" id="host-card">
+    <h2>⚙️ ホスト設定</h2>
+    <div id="host-body">
       <div id="auth-area"></div>
       <div class="field">
         <label>誰もリクエストしていない時に流すプレイリスト</label>
@@ -113,6 +113,21 @@
     </div>
   </section>
 
+  <!-- 履歴 -->
+  <section class="card">
+    <h2 class="collapsible" id="history-toggle">再生履歴 <span class="muted" id="history-count"></span> <span class="chev">▾</span></h2>
+    <div id="history-body" class="hidden">
+      <ul id="history" class="track-list"></ul>
+      <div id="history-empty" class="muted">まだ履歴はありません</div>
+    </div>
+  </section>
+
+  <!-- ホスト画面への入口(みんなの画面だけ) -->
+  <section class="card guest-only">
+    <a href="#host" class="btn btn-wide host-link">⚙️ ホスト画面を開く</a>
+    <div class="muted small-note" style="text-align:center">プレイリストの設定・スキップ・参加者の確認はこちら</div>
+  </section>
+
   <footer id="app-version" class="app-footer muted"></footer>
 
   <!-- 名前入力モーダル -->
@@ -123,6 +138,19 @@
       <p id="name-error" class="muted hidden" style="color:#ff9d9a"></p>
       <input type="text" id="name-input" maxlength="20" placeholder="例: たろう">
       <button id="name-save" class="btn btn-primary">はじめる</button>
+    </div>
+  </div>
+
+  <!-- Dashboardへの登録のお願い(Spotify連携で「登録されていません」と出た人) -->
+  <div id="register-modal" class="modal hidden">
+    <div class="modal-box">
+      <h2>登録をお願いする</h2>
+      <p class="muted">お気に入りやプレイリストから選ぶには、ホストがあなたを登録する必要があります。連携したいSpotifyアカウントのメールアドレスを入れてください。</p>
+      <p class="muted small-note">メールアドレスはホストの端末にだけ表示され、連携できたら消えます。</p>
+      <p id="register-error" class="muted hidden" style="color:#ff9d9a"></p>
+      <input type="email" id="register-input" maxlength="254" autocomplete="email" inputmode="email" placeholder="例: taro@example.com">
+      <button id="register-send" class="btn btn-primary">ホストに送る</button>
+      <button id="register-cancel" class="btn">やめる</button>
     </div>
   </div>
 

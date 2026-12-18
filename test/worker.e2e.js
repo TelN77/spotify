@@ -410,6 +410,26 @@ async function main() {
       assert.ok(JSON.parse(text.slice(6)).authorized);
     });
 
+    await step('ホスト画面: 画面を開いている人が分かり、閉じると「開いていない」になる', async () => {
+      const host = await fetch(BASE + '/host', { redirect: 'manual' });
+      assert.strictEqual(host.status, 302);
+      assert.ok(host.headers.get('location').endsWith('/#host'), host.headers.get('location'));
+      const members = async () => (await (await api('/api/host/members?clientId=viewer')).json()).members;
+      const ken = (list) => list.find((m) => m.name === 'ken');
+      const ctrl = new AbortController();
+      const r = await fetch(BASE + `/api/events?code=${CODE}&clientId=c3`, { signal: ctrl.signal });
+      await r.body.getReader().read();
+      assert.ok(ken(await members()).online, '画面を開いているのに「開いている」になっていない');
+      ctrl.abort();
+      // 閉じたことに気づくまで、ホスト画面の更新(5秒ごと)数回分は待つ
+      let online = true;
+      for (let i = 0; i < 6 && online; i++) {
+        await sleep(1500);
+        online = ken(await members()).online;
+      }
+      assert.strictEqual(online, false, '画面を閉じても「開いている」のまま');
+    });
+
     console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約45秒)');
     await sleep(TRACK_MS * 7 + 3000);
 
