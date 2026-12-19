@@ -490,6 +490,22 @@ async function main() {
       assert.strictEqual(me.connected, false, '解除したのに連携したまま');
     });
 
+    await step('ホスト画面から、Spotify連携していない人も一覧から消せる(名前を入れ直せば戻れる)', async () => {
+      const members = async () => (await (await hostApi('/api/host/members?clientId=viewer')).json()).members;
+      const ken = (await members()).find((m) => m.name === 'ken');
+      assert.ok(ken && !ken.spotify, 'ken が一覧に無い');
+      const r = await hostApi('/api/host/remove', { method: 'POST', body: JSON.stringify({ clientId: 'viewer', key: ken.key }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(await r.json()));
+      assert.ok(!(await members()).find((m) => m.key === ken.key), '消したのに一覧に残っている');
+      const s = await (await api('/api/state')).json();
+      assert.ok(s.removed.includes(ken.key), '本人の画面に知らせる印が無い');
+      const add = await api('/api/queue', { method: 'POST', body: JSON.stringify({ uri: 'spotify:track:K1', name: 'K1', user: 'ken', clientId: 'c3' }) });
+      assert.strictEqual(add.status, 403, '消された人が曲を追加できてしまう');
+      const back = await api('/api/name', { method: 'POST', body: JSON.stringify({ name: 'ken', clientId: 'c3', rejoin: true }) });
+      assert.strictEqual(back.status, 200);
+      assert.ok((await members()).find((m) => m.key === ken.key), '名前を入れ直しても戻らない');
+    });
+
     console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約45秒)');
     await sleep(TRACK_MS * 7 + 3000);
 

@@ -64,9 +64,15 @@ const ONLINE_MS = 40 * 1000;
 /** 友だちから届いた「Dashboardに登録して」のお願い(メールアドレス)の保存期間と上限 */
 const REG_REQUEST_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_REG_REQUESTS = 30;
+/** ホスト画面で「消す」を押した人の記録。名前を入れ直すまで一覧に出さない */
+const REMOVED_TTL_MS = 14 * 24 * 3600 * 1000;
+const MAX_REMOVED = 100;
+/** 「外されました」を本人の画面に知らせる期間 */
+const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
+const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-19.1';
+const APP_VERSION = '2026-12-19.2';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -382,6 +388,8 @@ class JamRoom {
     this.members = {}; // 名前の登録 ownerKey(端末) → { name, at }(同じ名前を別の人が使えないように)
     /** Dashboardへの登録のお願い ownerKey(端末) → { email, name, at }(メールアドレスはホストの端末にだけ見せる) */
     this.regRequests = {};
+    /** ホスト画面で消された人 ownerKey(端末) → 消した時刻。名前を入れ直すまで一覧に出さず、曲の追加もできない */
+    this.removedMembers = {};
     /** ホストとしてSpotifyにログインした端末(ownerKey の一覧)。メールアドレスを見られるのはこの端末だけ */
     this.hostDevices = [];
 
@@ -455,6 +463,7 @@ class JamRoom {
       oauthStates: this.oauthStates,
       members: this.members,
       regRequests: this.regRequests,
+      removedMembers: this.removedMembers,
       hostDevices: this.hostDevices,
     };
   }
@@ -485,6 +494,7 @@ class JamRoom {
     this.oauthStates = snap.oauthStates || {};
     this.members = snap.members && typeof snap.members === 'object' ? snap.members : {};
     this.regRequests = snap.regRequests && typeof snap.regRequests === 'object' ? snap.regRequests : {};
+    this.removedMembers = snap.removedMembers && typeof snap.removedMembers === 'object' ? snap.removedMembers : {};
     this.hostDevices = Array.isArray(snap.hostDevices) ? snap.hostDevices : [];
   }
 
@@ -1261,6 +1271,11 @@ class JamRoom {
             skippedCount: fb.tracks.filter((t) => !isPlayableEntry(t)).length,
           }
         : null,
+      // ホスト画面で消された端末(公開してよい印だけ)。本人の画面が「外されました」と気づくため
+      removed: Object.entries(this.removedMembers)
+        .filter(([, at]) => this.now() - at < REMOVED_NOTICE_MS)
+        .map(([key]) => key)
+        .slice(-50),
     };
   }
 
@@ -1358,6 +1373,7 @@ class JamRoom {
       if (path === '/api/host/members' && method === 'GET') return await this.hostMembers(query, level);
       if (path === '/api/host/register-done' && method === 'POST') return this.registerDone(body, level);
       if (path === '/api/host/kick' && method === 'POST') return this.hostKick(body, level);
+      if (path === '/api/host/remove' && method === 'POST') return this.hostRemove(body, level);
       if (path === '/api/register-request' && method === 'POST') return this.registerRequest(body);
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
@@ -1376,6 +1392,9 @@ class JamRoom {
     }
     const role = query.role === 'guest' ? 'guest' : 'host';
     if (role === 'guest' && !query.clientId) return htmlPage(400, 'clientId がありません');
+    if (role === 'guest' && this.isRemoved(String(query.clientId))) {
+      return htmlPage(403, REMOVED_MSG + '。アプリに戻って名前を入れてから、もう一度押してください。');
+    }
     const state = crypto.randomUUID().replace(/-/g, '');
     const redirectUri = this.redirectUriFor(origin);
     this.pruneOauthStates();
@@ -1583,6 +1602,8 @@ class JamRoom {
     if (this.hostProfile) {
       for (const d of this.hostDevices) if (d && d.hostId === this.hostProfile.id && rows.has(d.key)) rows.get(d.key).host = true;
     }
+    this.pruneRemoved();
+    for (const key of Object.keys(this.removedMembers)) rows.delete(key);
     const members = [...rows.values()].sort(
       (a, b) => Number(b.online) - Number(a.online) || b.lastSeen - a.lastSeen
     );
@@ -1596,6 +1617,7 @@ class JamRoom {
   registerRequest(body) {
     const cid = String(body.clientId || '').slice(0, 100);
     if (!cid) return json({ error: 'clientId がありません' }, 400);
+    if (this.isRemoved(cid)) return json({ error: REMOVED_MSG, removed: true }, 403);
     const email = String(body.email || '').trim();
     if (email.length > 254 || !EMAIL_RE.test(email)) return json({ error: 'メールアドレスの形が正しくありません' }, 400);
     this.pruneRegRequests();
@@ -1642,6 +1664,52 @@ class JamRoom {
     if (!removed) return json({ error: 'この人はSpotifyと連携していません' }, 404);
     this.persist();
     return json({ ok: true });
+  }
+
+  /**
+   * ホスト画面から、その人(端末)を参加者一覧から消す。Spotify連携の有無に関係なく使える。
+   * 名前・Spotify連携・登録のお願いを消し、本人が名前を入れ直すまで一覧に出さず、曲も追加できなくする。
+   * songs: true なら、まだ流れていないその人のリクエストも消す(Spotifyに送り済みの1曲は除く)
+   */
+  hostRemove(body, level = 'host') {
+    const viewer = String(body.clientId || '');
+    if (!this.canSeePrivate(level, viewer)) return json({ error: 'ホストの端末からだけ操作できます' }, 403);
+    const key = String(body.key || '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(key)) return json({ error: '消す人が指定されていません' }, 400);
+    if (key === ownerKey(viewer)) return json({ error: '自分自身は消せません' }, 400);
+    if (this.hostDevices.some((d) => d && d.key === key)) return json({ error: 'ホストの端末は消せません' }, 400);
+    for (const cid of Object.keys(this.guests)) if (ownerKey(cid) === key) delete this.guests[cid];
+    delete this.members[key];
+    delete this.regRequests[key];
+    let removedSongs = 0;
+    if (body.songs) {
+      const keep = (t) =>
+        !t.clientId || ownerKey(t.clientId) !== key || (this.queuedTrack && this.queuedTrack.id === t.id) || this.sendingId === t.id;
+      const before = this.pending.length;
+      this.pending = this.pending.filter(keep);
+      removedSongs = before - this.pending.length;
+    }
+    this.removedMembers[key] = this.now();
+    this.pruneRemoved();
+    this.persist();
+    this.onChange();
+    return json({ ok: true, removedSongs });
+  }
+
+  isRemoved(cid) {
+    return !!(cid && this.removedMembers[ownerKey(cid)]);
+  }
+
+  pruneRemoved() {
+    const now = this.now();
+    for (const [k, at] of Object.entries(this.removedMembers)) if (!at || now - at > REMOVED_TTL_MS) delete this.removedMembers[k];
+    const keys = Object.keys(this.removedMembers);
+    if (keys.length > MAX_REMOVED) {
+      keys
+        .sort((a, b) => this.removedMembers[a] - this.removedMembers[b])
+        .slice(0, keys.length - MAX_REMOVED)
+        .forEach((k) => delete this.removedMembers[k]);
+    }
   }
 
   /** ホストのSpotifyに紐づく、その場限りの再生状態を消す */
@@ -1696,6 +1764,7 @@ class JamRoom {
       name: g ? g.name : null,
       canSave: g ? this.guestCanSave(g) : false,
       regRequested: !!(cid && this.regRequests[ownerKey(cid)]),
+      removed: this.isRemoved(cid),
     });
   }
 
@@ -1838,16 +1907,21 @@ class JamRoom {
    * 名前を登録する。別の人が使っている名前ならエラー。
    * 名前を変えたら、まだ流れていない自分のリクエストの表示名も変える。
    */
-  claimName(rawName, cid) {
+  claimName(rawName, cid, rejoin = false) {
     const name = String(rawName || '').trim().slice(0, 40);
     if (!name) return { error: '名前を入れてください', status: 400 };
+    // ホスト画面で消された人は、本人が名前を入れ直したとき(rejoin)だけ戻れる。
+    // (画面を開き直したときの自動の登録し直しや、曲の追加では戻らない)
+    if (this.isRemoved(cid) && !rejoin) return { error: REMOVED_MSG, status: 403, removed: true };
     if (this.nameTaken(name, cid)) {
       return { error: `「${name}」は他の人が使っています。別の名前にしてください`, status: 409 };
     }
     const key = ownerKey(cid);
+    const wasRemoved = !!this.removedMembers[key];
+    delete this.removedMembers[key];
     const prev = this.members[key];
     this.members[key] = { name, at: this.now() };
-    if (!prev || prev.name !== name) {
+    if (!prev || prev.name !== name || wasRemoved) {
       for (const t of this.pending) if (t.clientId === cid) t.addedBy = name;
       if (this.queuedTrack && this.queuedTrack.clientId === cid) this.queuedTrack.addedBy = name;
       this.pruneMembers();
@@ -1876,8 +1950,8 @@ class JamRoom {
 
   setName(body) {
     if (!body.clientId) return json({ error: 'clientId がありません' }, 400);
-    const r = this.claimName(body.name, String(body.clientId).slice(0, 100));
-    if (r.error) return json({ error: r.error, nameTaken: r.status === 409 }, r.status);
+    const r = this.claimName(body.name, String(body.clientId).slice(0, 100), body.rejoin === true);
+    if (r.error) return json({ error: r.error, nameTaken: r.status === 409, removed: !!r.removed }, r.status);
     return json({ ok: true, name: r.name });
   }
 
@@ -1909,7 +1983,7 @@ class JamRoom {
       local = { local: true, pos, contextUri: String(body.contextUri) };
     }
     const who = this.claimName(user, cid);
-    if (who.error) return json({ error: who.error, needName: true }, who.status);
+    if (who.error) return json({ error: who.error, needName: true, removed: !!who.removed }, who.status);
     const ms = Number(durationMs);
     const item = {
       id: crypto.randomUUID(),

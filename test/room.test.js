@@ -614,6 +614,97 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(!r.guests['taro-phone']);
   });
 
+  await test('ホスト画面から、Spotify連携していない人も参加者一覧から消せる(名前を入れ直すまで戻れない)', async () => {
+    let now = 1_000_000;
+    const r = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA', hostCode: 'HOSTPW', now: () => now });
+    const as = (o) => r.handle(req({ code: 'MINNA', ...o }));
+    const host = (o) => r.handle(req({ hostCode: 'HOSTPW', ...o }));
+    await as({ method: 'POST', path: '/api/name', body: { name: 'はな', clientId: 'hana-phone' } });
+    await as({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'はな', clientId: 'hana-phone' } });
+    await as({ method: 'POST', path: '/api/register-request', body: { clientId: 'hana-phone', email: 'hana@example.com' } });
+    r.streamOpened('hana-phone');
+    const key = ownerKey('hana-phone');
+    let list = (await host({ path: '/api/host/members', query: { clientId: 'host-phone' } })).json.members;
+    assert.ok(list.find((m) => m.key === key && !m.spotify), 'はなが一覧に無い');
+
+    // みんな用の合言葉では消せない
+    let res = await as({ method: 'POST', path: '/api/host/remove', body: { clientId: 'x', key } });
+    assert.strictEqual(res.status, 403);
+
+    res = await host({ method: 'POST', path: '/api/host/remove', body: { clientId: 'host-phone', key } });
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.strictEqual(res.json.removedSongs, 0);
+    const body = await host({ path: '/api/host/members', query: { clientId: 'host-phone' } });
+    assert.ok(!body.json.members.find((m) => m.key === key), '画面を開いたままでも、一覧から消えていない');
+    assert.strictEqual(body.json.requests.length, 0, '登録のお願いが残っている');
+    assert.strictEqual(r.pending.length, 1, '「曲は残す」なのに曲が消えた');
+    // 本人の画面に知らせる印(公開してよい端末の印だけ)
+    assert.ok(r.stateJson().removed.includes(key));
+    assert.ok(!JSON.stringify(r.stateJson()).includes('hana-phone'));
+    assert.strictEqual((await as({ path: '/api/me', query: { clientId: 'hana-phone' } })).json.removed, true);
+
+    // 画面を開き直したときの自動の登録し直し・曲の追加・Spotify連携・登録のお願いでは戻れない
+    res = await as({ method: 'POST', path: '/api/name', body: { name: 'はな', clientId: 'hana-phone' } });
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(res.json.removed, true);
+    res = await as({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:B', name: 'B', user: 'はな', clientId: 'hana-phone' } });
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(res.json.removed, true);
+    res = await as({ path: '/login', query: { role: 'guest', clientId: 'hana-phone' } });
+    assert.strictEqual(res.status, 403);
+    res = await as({ method: 'POST', path: '/api/register-request', body: { clientId: 'hana-phone', email: 'hana@example.com' } });
+    assert.strictEqual(res.status, 403);
+    assert.ok(!(await host({ path: '/api/host/members', query: { clientId: 'host-phone' } })).json.members.find((m) => m.key === key));
+
+    // 保存→復元しても消えたまま
+    const b = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA', hostCode: 'HOSTPW', now: () => now });
+    b.restore(JSON.parse(JSON.stringify(r.snapshot())));
+    assert.strictEqual(b.isRemoved('hana-phone'), true);
+
+    // 本人が名前を入れ直せば戻れる(同じ名前でも別の名前でも)
+    now += 1000;
+    res = await as({ method: 'POST', path: '/api/name', body: { name: 'はなこ', clientId: 'hana-phone', rejoin: true } });
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.ok(!r.stateJson().removed.includes(key));
+    list = (await host({ path: '/api/host/members', query: { clientId: 'host-phone' } })).json.members;
+    assert.ok(list.find((m) => m.key === key && m.name === 'はなこ' && m.online), JSON.stringify(list));
+    assert.strictEqual(r.pending[0].addedBy, 'はなこ');
+    res = await as({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:B', name: 'B', user: 'はなこ', clientId: 'hana-phone' } });
+    assert.strictEqual(res.status, 200);
+  });
+
+  await test('消すときに「曲も消す」を選ぶと、まだ流れていない曲だけ消える(Spotifyに送り済みの1曲は残る)', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), hostCode: 'HOSTPW' });
+    const add = (n, cid, user) => r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:' + n, name: n, user, clientId: cid } }));
+    await add('A1', 'ken-phone', 'けん');
+    await add('A2', 'ken-phone', 'けん');
+    await add('A3', 'ken-phone', 'けん');
+    await add('B1', 'hana-phone', 'はな');
+    r.queuedTrack = r.pending[0];
+    const res = await r.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/remove', body: { clientId: 'host-phone', key: ownerKey('ken-phone'), songs: true } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.strictEqual(res.json.removedSongs, 2);
+    assert.deepStrictEqual(r.pending.map((t) => t.name), ['A1', 'B1']);
+    // 名前が空いたので、他の人が使える
+    const taken = await r.handle(req({ method: 'POST', path: '/api/name', body: { name: 'けん', clientId: 'other-phone' } }));
+    assert.strictEqual(taken.status, 409, 'Spotifyに送り済みの曲に名前が残っている間は使えない');
+  });
+
+  await test('自分自身とホストの端末は消せない。合言葉が未設定なら、ホストの端末からだけ消せる', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-phone' });
+    await r.handle(req({ method: 'POST', path: '/api/name', body: { name: 'はな', clientId: 'hana-phone' } }));
+    const rm = (viewer, key) => r.handle(req({ method: 'POST', path: '/api/host/remove', body: { clientId: viewer, key } }));
+    assert.strictEqual((await rm('hana-phone', ownerKey('hana-phone'))).status, 403, 'ホストの端末でないのに消せた');
+    assert.strictEqual((await rm('host-phone', ownerKey('host-phone'))).status, 400);
+    assert.strictEqual((await rm('host-phone', 'x"><img')).status, 400);
+    const r2 = newRoom({ fetch: fakeSpotify(), hostCode: 'HOSTPW' });
+    r2.hostDevices.push({ key: ownerKey('host-phone2'), hostId: 'host-id' });
+    const res = await r2.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/remove', body: { clientId: 'someone', key: ownerKey('host-phone2') } }));
+    assert.strictEqual(res.status, 400, 'ホストの端末を消せた');
+    assert.strictEqual((await rm('host-phone', ownerKey('hana-phone'))).status, 200);
+  });
+
   console.log('長いプレイリスト');
 
   const plItems = (from, n) => Array.from({ length: n }, (_, i) => ({ track: { id: 'T' + (from + i), uri: 'spotify:track:T' + (from + i), name: 'S' + (from + i), artists: [{ name: 'a' }], duration_ms: 1000 } }));

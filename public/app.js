@@ -142,6 +142,8 @@ async function jsonFetch(url, opts = {}) {
     await showHostCodeModal(!!hostCode);
     return jsonFetch(url, opts);
   }
+  // ホスト画面で参加者一覧から消された → 名前を入れ直してもらう
+  if (json && json.removed === true) handleRemoved();
   if (!res.ok) throw Object.assign(new Error(json.error || 'エラーが発生しました'), { data: json, status: res.status });
   return json;
 }
@@ -162,15 +164,16 @@ function showNameModal(error) {
  * 名前をサーバーに登録する(同じ名前を別の人が使っていたら断られる)。
  * 通信できない場合は、とりあえずこの端末にだけ覚えておく(曲を追加するときに改めて確認される)。
  */
-async function registerName(v) {
+async function registerName(v, rejoin = false) {
   try {
     await jsonFetch('/api/name', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: v, clientId }),
+      // rejoin: 本人が名前を入力した(ホスト画面で消された人は、これでだけ戻れる)
+      body: JSON.stringify({ name: v, clientId, rejoin }),
     });
   } catch (e) {
-    if (e.status === 409 || e.status === 400) return e.message;
+    if (e.status === 409 || e.status === 400 || (e.data && e.data.removed)) return e.message;
   }
   myName = v;
   localStorage.setItem('jam.name', myName);
@@ -182,7 +185,7 @@ $('name-save').addEventListener('click', async () => {
   const v = $('name-input').value.trim();
   if (!v) return;
   $('name-save').disabled = true;
-  const error = await registerName(v);
+  const error = await registerName(v, true);
   $('name-save').disabled = false;
   if (error) return showNameModal(error);
   $('name-modal').classList.add('hidden');
@@ -197,6 +200,26 @@ function renderMe() {
     : '';
   const r = $('rename');
   if (r) r.addEventListener('click', (e) => { e.preventDefault(); showNameModal(); });
+}
+
+/**
+ * ホスト画面で参加者一覧から消された。名前とSpotify連携を片付けて、名前を入れ直してもらう
+ * (入れ直せばまた参加できる)
+ */
+const REMOVED_TEXT = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
+let removedHandled = false;
+function handleRemoved() {
+  if (removedHandled) return;
+  removedHandled = true;
+  myName = '';
+  localStorage.removeItem('jam.name');
+  renderMe();
+  if (guest.connected) {
+    guest = { ...guest, connected: false, name: null };
+    resetGuestLibrary();
+    renderConnectAreas();
+  }
+  showNameModal(REMOVED_TEXT);
 }
 
 /** ホスト画面を表示中か(同じページを #host で切り替える) */
@@ -221,6 +244,7 @@ async function loadGuestStatus() {
   try {
     const wasConnected = guest.connected;
     guest = await jsonFetch('/api/me?clientId=' + clientId);
+    if (guest.removed) handleRemoved();
     // ホストにログアウトさせられた等で連携が切れていたら、自分のライブラリの一覧を片付ける
     if (wasConnected && !guest.connected) resetGuestLibrary();
     if (guest.connected && !myName && guest.name) {
@@ -369,6 +393,8 @@ let state = null;
 
 function applyState(s) {
   state = s;
+  if (Array.isArray(s.removed) && s.removed.includes(myOwner)) handleRemoved();
+  else removedHandled = false; // 名前を入れ直して戻れた
   render();
 }
 
@@ -1273,6 +1299,10 @@ function memberRow(m, now, canKick) {
   const kick = m.spotify && canKick
     ? `<button class="btn btn-small btn-kick" data-kick="${esc(m.key)}" data-kick-name="${esc(name)}">ログアウトさせる</button>`
     : '';
+  // 参加者一覧から消す(Spotify連携していない人も)。ホストの端末と自分は消せない
+  const remove = canKick && !m.host && m.key !== myOwner
+    ? `<button class="btn btn-small btn-kick" data-remove="${esc(m.key)}" data-remove-name="${esc(name)}" data-remove-pending="${Number(m.pending) || 0}">消す</button>`
+    : '';
   return `<li>
     <span class="m-dot${m.online ? ' on' : ''}"></span>
     <div class="m-main">
@@ -1282,7 +1312,7 @@ function memberRow(m, now, canKick) {
     </div>
     <div class="m-side">
       <span class="m-when${m.online ? ' on' : ''}">${m.online ? '開いている' : esc(agoLabel(m.lastSeen, now))}</span>
-      ${kick}
+      ${kick}${remove}
     </div>
   </li>`;
 }
@@ -1375,6 +1405,34 @@ async function copyText(text) {
     return ok;
   }
 }
+
+// ホスト画面から、その人を参加者一覧から消す
+$('members').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-remove]');
+  if (!btn) return;
+  const name = btn.dataset.removeName;
+  const pending = Number(btn.dataset.removePending) || 0;
+  const ok = confirm(
+    `${name} さんを参加者一覧から消しますか？\n\n` +
+      '・名前とSpotify連携が消えます\n' +
+      '・本人の画面では、名前を入れ直すまで曲を追加できなくなります（入れ直せばまた参加できます）'
+  );
+  if (!ok) return;
+  const songs = pending > 0 && confirm(`${name} さんのリクエスト待ちの曲（${pending}曲）も消しますか？\n（Spotifyに「投入済み」の曲は消せません）\n\nOK: 曲も消す\nキャンセル: 曲は残す`);
+  btn.disabled = true;
+  try {
+    await jsonFetch('/api/host/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, key: btn.dataset.remove, songs }),
+    });
+    lastMembersHtml = '';
+    loadMembers();
+  } catch (err) {
+    btn.disabled = false;
+    alert(err.message);
+  }
+});
 
 // ホスト画面から、その人のSpotify連携を解除する(勝手にログアウトさせる)
 $('members').addEventListener('click', async (e) => {
