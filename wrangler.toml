@@ -20,8 +20,8 @@ tag = "v1"
 new_sqlite_classes = ["JamRoomDO"]
 
 [vars]
-# 再生中のポーリング間隔(ミリ秒)
-POLL_INTERVAL_MS = "3000"
+# 再生中のポーリング間隔(ミリ秒)。短くするとSpotifyのアクセス制限にかかりやすくなる
+POLL_INTERVAL_MS = "5000"
 
 # 以下は秘密情報なので、ここには書かずに次のコマンドで登録する:
 #   npx wrangler secret put SPOTIFY_CLIENT_ID

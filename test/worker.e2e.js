@@ -40,6 +40,8 @@ const player = {
   tokenRequests: 0,
   liked: new Set(),
   contextPlays: [],
+  /** 秒数を入れると、Spotify API(/v1/...)へのアクセスに 429 + その Retry-After を返す */
+  blockSeconds: 0,
 };
 
 function advance() {
@@ -103,6 +105,10 @@ const fake = http.createServer((req, res) => {
         expires_in: 3600,
         scope: 'user-library-read user-library-modify playlist-read-private playlist-read-collaborative',
       });
+    }
+    if (player.blockSeconds && p.startsWith('/v1/')) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(player.blockSeconds) });
+      return res.end(JSON.stringify({ error: { status: 429, message: 'API rate limit exceeded' } }));
     }
     if (p === '/v1/me') return send(200, { id: 'host', display_name: 'Host' });
     if (p === '/v1/me/library' && req.method === 'PUT') {
@@ -515,7 +521,7 @@ async function main() {
       assert.deepStrictEqual(played.slice(0, 3), ['A1', 'B1', 'A2'], '再生順: ' + played.join(', '));
       // その後はプレイリストの順(ローカルファイルの曲も順番通り)
       assert.deepStrictEqual(played.slice(3, 6), ['P1', 'L1', 'P2'], '再生順: ' + played.join(', '));
-      assert.deepStrictEqual(player.contextPlays, [LOCAL], 'ローカルファイルの流し方が想定外');
+      assert.deepStrictEqual(player.contextPlays, [LOCAL], 'ローカルファイルの流し方が想定外: ' + JSON.stringify(player.contextPlays) + ' 再生順: ' + played.join(', '));
     });
 
     await step('同じ曲を二重にキューへ入れていない', async () => {
@@ -558,6 +564,32 @@ async function main() {
       await sleep(TRACK_MS * 2 + 1000);
       assert.ok(player.playLog.length > before, '再起動後に再生が進んでいない');
       assert.deepStrictEqual(player.dupeQueueEvents, []);
+    });
+
+    await step('Spotifyに長く止められたら、その間は一切呼ばず(再起動しても)、再開時刻を画面に出す', async () => {
+      player.blockSeconds = 7200; // 2時間待て
+      const before = player.requestCount;
+      let s = null;
+      for (let i = 0; i < 20 && !(s && s.rateLimitMs); i++) {
+        await sleep(500);
+        s = await (await api('/api/state')).json();
+      }
+      assert.ok(s.rateLimitMs > 7000 * 1000, '画面に残り時間が出ない: ' + JSON.stringify(s.rateLimitMs));
+      const hit = player.requestCount;
+      assert.ok(hit > before, '429になっていない');
+      // 以前は「10分」で切り上げていたので、2時間の指定でも途中で呼んでいた
+      await sleep(4000);
+      const search = await api('/api/search?q=test');
+      assert.strictEqual(search.status, 429);
+      assert.strictEqual(player.requestCount, hit, '止められている間にSpotifyを呼んだ');
+      await stopWorker(worker);
+      worker = startServer(TARGET, persistDir);
+      await waitForWorker(worker);
+      await sleep(3000);
+      assert.strictEqual(player.requestCount, hit, '再起動したら、止められている間なのにSpotifyを呼んだ');
+      s = await (await api('/api/state')).json();
+      assert.ok(s.rateLimitMs > 7000 * 1000, '再起動したら待ち時間を忘れた');
+      player.blockSeconds = 0;
     });
 
     await step('ホストの連携を解除すると、Spotifyへのアクセスが止まる(再起動後も)', async () => {

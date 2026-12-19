@@ -15,10 +15,13 @@ import core from '../core/room.js';
 
 const { JamRoom } = core;
 
-/** 再生中のポーリング間隔 */
-const DEFAULT_POLL_MS = 3000;
+/**
+ * 再生中のポーリング間隔。次の1曲は常にSpotifyのキューに載せてあるので、
+ * 確認が数秒遅れても曲は途切れない(Spotifyのアクセス制限にかからないよう控えめにする)
+ */
+const DEFAULT_POLL_MS = 5000;
 /** 再生していない(一時停止・端末なし)ときのポーリング間隔 */
-const IDLE_POLL_MS = 20000;
+const IDLE_POLL_MS = 30000;
 /** 再生も画面アクセスもない状態がこれだけ続いたらポーリングを止める(次のアクセスで再開) */
 const DEEP_IDLE_MS = 2 * 60 * 60 * 1000;
 
@@ -134,27 +137,47 @@ export class JamRoomDO {
     await this.saveIfDirty();
 
     if (!this.room.tokens) return; // ホスト未ログインなら止める(ログインで再開)
+    // Spotifyに止められている間は呼ばずに、解けるまで眠る(途中で呼ぶと制限が延びることがある)
+    const blocked = this.room.rateLimitRemainingMs();
+    if (blocked > 0) {
+      await this.scheduleAlarm(blocked + 2000);
+      return;
+    }
     const now = Date.now();
     const lastActivity = Math.max(this.room.lastPlayingAt, this.lastRequestAt);
     if (!this.room.isPlaying && now - lastActivity > DEEP_IDLE_MS) {
       console.log('[alarm] 長時間再生がないためポーリングを停止(次のアクセスで再開)');
       return;
     }
-    await this.scheduleAlarm(this.room.isPlaying ? this.pollMs : IDLE_POLL_MS);
+    if (!this.room.isPlaying) return this.scheduleAlarm(IDLE_POLL_MS);
+    // 曲の終わりの直後にも確認して、「再生中」の表示をすぐ次の曲に切り替える
+    const end = this.room.msUntilTrackEnd();
+    const next = end == null ? this.pollMs : Math.min(this.pollMs, Math.max(Math.min(1000, this.pollMs), end + 1500));
+    await this.scheduleAlarm(next);
   }
 
-  /** 指定時間後にポーリングする(既にもっと早い予定があればそちらを優先) */
-  async scheduleAlarm(ms) {
+  /**
+   * 指定時間後にポーリングする(既にもっと早い予定があればそちらを優先)。
+   * 同時に呼ばれると「確認→設定」が入り混じって遅い方の予定が勝つことがあるので、1つずつ順番に処理する
+   * (ローカルファイルの曲へ切り替える時刻の予定が上書きされて、切り替えが遅れるのを防ぐ)
+   */
+  scheduleAlarm(ms) {
     const at = Date.now() + ms;
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+    this.alarmChain = (this.alarmChain || Promise.resolve())
+      .then(async () => {
+        const current = await this.ctx.storage.getAlarm();
+        if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+      })
+      .catch((e) => console.error('[alarm] 予定の設定に失敗:', e && e.message));
+    return this.alarmChain;
   }
 
   /** ホストがログイン済みなのにポーリングが止まっていたら再開する */
   async ensureAlarm() {
     if (!this.room.tokens) return;
+    await (this.alarmChain || Promise.resolve());
     const current = await this.ctx.storage.getAlarm();
-    if (current === null) await this.ctx.storage.setAlarm(Date.now() + 300);
+    if (current === null) await this.scheduleAlarm(300);
   }
 
   async saveIfDirty() {

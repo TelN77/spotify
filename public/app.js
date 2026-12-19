@@ -391,8 +391,12 @@ if (location.hash === '#register') {
 
 let state = null;
 
+/** Spotifyに止められている場合、解ける時刻(この端末の時計で) */
+let rateLimitUntil = 0;
+
 function applyState(s) {
   state = s;
+  rateLimitUntil = s.rateLimitMs ? Date.now() + s.rateLimitMs : 0;
   if (Array.isArray(s.removed) && s.removed.includes(myOwner)) handleRemoved();
   else removedHandled = false; // 名前を入れ直して戻れた
   render();
@@ -604,6 +608,31 @@ function render() {
   refreshSaved();
 }
 
+/** Spotifyに止められている間のお知らせ(いつ再開するか) */
+function rateLimitText() {
+  const left = rateLimitUntil - Date.now();
+  const when =
+    left <= 0
+      ? 'まもなく自動で再開します'
+      : (() => {
+          const at = new Date(rateLimitUntil);
+          const hm = `${at.getHours()}:${String(at.getMinutes()).padStart(2, '0')}`;
+          const min = Math.ceil(left / 60000);
+          const wait = min < 60 ? `あと約${min}分` : `あと約${Math.floor(min / 60)}時間${min % 60 ? (min % 60) + '分' : ''}`;
+          const day = at.toDateString() === new Date().toDateString() ? '' : `${at.getMonth() + 1}/${at.getDate()} `;
+          return `${day}${hm}ごろ（${wait}）に自動で再開します`;
+        })();
+  return (
+    '⏳ Spotifyから「アクセスが多すぎる」と言われたため、Spotifyへの接続を一時的に止めています。' +
+    when +
+    '。今流れている曲と「次に再生」の1曲はそのまま流れ、リクエストは再開後に順番に流します。'
+  );
+}
+// 止められている間はサーバーから更新が届かないので、残り時間の表示だけ自分で進める
+setInterval(() => {
+  if (rateLimitUntil && state) renderState();
+}, 30000);
+
 function renderState() {
 
   $('app-version').textContent = 'バージョン ' + (state.version || '不明(古い版)');
@@ -614,6 +643,9 @@ function renderState() {
     // 連携を解除した直後は、そのお知らせを優先して出す
     banner.textContent =
       state.notice || 'ホストのSpotifyが連携されていません。「ホスト画面」からホストがログインしてください。';
+    banner.classList.remove('hidden');
+  } else if (rateLimitUntil) {
+    banner.textContent = rateLimitText();
     banner.classList.remove('hidden');
   } else if (state.pollError) {
     banner.textContent = 'Spotifyとの通信でエラー: ' + state.pollError;
@@ -1120,6 +1152,8 @@ async function loadPlaylistPages(p, offset, token) {
       offset = json.nextOffset;
       pages++;
       $('pl-title').textContent = `${p.name}（${plTracks.length}曲${offset != null ? '・読み込み中…' : ''}）`;
+      // Spotifyへ一気に何十回も聞くとアクセス制限にかかりやすいので、少し間をあける
+      if (offset != null) await new Promise((r) => setTimeout(r, 250));
     }
     if (!plTracks.length) list.innerHTML = '<li class="muted">このプレイリストに追加できる曲はありません</li>';
   } catch (e) {

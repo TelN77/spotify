@@ -16,7 +16,7 @@ require('dotenv').config();
 const { JamRoom } = require('./core/room.js');
 
 const PORT = Number(process.env.PORT || 8888);
-const POLL_MS = Number(process.env.POLL_INTERVAL_MS || 3000);
+const POLL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
 
 const DATA_DIR = process.env.JAM_DATA_DIR || path.join(__dirname, 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'tokens.json');
@@ -40,10 +40,10 @@ function persistToDisk(room) {
   fs.writeFileSync(TOKEN_FILE, JSON.stringify(room.tokens, null, 2));
   fs.writeFileSync(GUESTS_FILE, JSON.stringify(room.guests, null, 2));
   const fb = room.fallback;
-  fs.writeFileSync(
-    STATE_FILE,
-    JSON.stringify(fb ? { fallbackPlaylistId: fb.id, fallbackPointer: fb.pointer } : {}, null, 2)
-  );
+  const settings = fb ? { fallbackPlaylistId: fb.id, fallbackPointer: fb.pointer } : {};
+  // Spotifyに止められている間に再起動しても、すぐ呼び直さないように残しておく
+  if (room.rateLimitedUntil > Date.now()) settings.rateLimitedUntil = room.rateLimitedUntil;
+  fs.writeFileSync(STATE_FILE, JSON.stringify(settings, null, 2));
 }
 
 // ---------------------------------------------------------------------------

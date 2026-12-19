@@ -64,6 +64,27 @@ const ONLINE_MS = 40 * 1000;
 /** 友だちから届いた「Dashboardに登録して」のお願い(メールアドレス)の保存期間と上限 */
 const REG_REQUEST_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_REG_REQUESTS = 30;
+/**
+ * Spotifyに「アクセスが多すぎる」(429)と言われたときに待つ最長時間。
+ * 開発モードのアプリは十数時間待たされることがあり、その間に再試行すると制限がさらに延びるため、
+ * Spotifyが指定した時間(Retry-After)は短く切り詰めずに守る
+ */
+const MAX_RATE_LIMIT_SEC = 48 * 3600;
+/** 友だちのお気に入り・プレイリストを覚えておく時間(同じ一覧を開き直すたびにSpotifyへ聞かない) */
+const GUEST_CACHE_MS = 3 * 60 * 1000;
+const MAX_GUEST_CACHE = 300;
+
+/** 待ち時間を「約3時間20分」のように表す */
+function formatWait(ms) {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  if (sec < 60) return `約${sec}秒`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `約${min}分`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m ? `約${h}時間${m}分` : `約${h}時間`;
+}
+
 /** ホスト画面で「消す」を押した人の記録。名前を入れ直すまで一覧に出さない */
 const REMOVED_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_REMOVED = 100;
@@ -72,7 +93,7 @@ const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
 const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-19.2';
+const APP_VERSION = '2026-12-19.3';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -400,8 +421,12 @@ class JamRoom {
     this.pollErr = null;
     /** 今の曲が流れている間にSpotifyのキューへ投入した回数(積み上がり防止の安全装置) */
     this.enqueuedThisTrack = 0;
-    /** Spotifyのアクセス制限(429)が解けるまでの時刻 */
+    /** Spotifyのアクセス制限(429)が解けるまでの時刻(保存する。再起動のたびに呼んで制限を延ばさないように) */
     this.rateLimitedUntil = 0;
+    /** 続けて429になった回数(Retry-Afterが無いときの待ち時間を延ばす) */
+    this.rateLimitStreak = 0;
+    /** 友だちのライブラリ(お気に入り・プレイリスト)の一時保存 */
+    this.guestCache = new Map();
     /** いまSpotifyへ送っている途中のリクエスト(この間は取り消し・並べ替え不可) */
     this.sendingId = null;
     /** 同じ曲の投入が続けて失敗した回数 { uri, count } */
@@ -465,6 +490,7 @@ class JamRoom {
       regRequests: this.regRequests,
       removedMembers: this.removedMembers,
       hostDevices: this.hostDevices,
+      rateLimitedUntil: this.rateLimitedUntil,
     };
   }
 
@@ -495,6 +521,7 @@ class JamRoom {
     this.members = snap.members && typeof snap.members === 'object' ? snap.members : {};
     this.regRequests = snap.regRequests && typeof snap.regRequests === 'object' ? snap.regRequests : {};
     this.removedMembers = snap.removedMembers && typeof snap.removedMembers === 'object' ? snap.removedMembers : {};
+    this.rateLimitedUntil = Number(snap.rateLimitedUntil || (snap.settings && snap.settings.rateLimitedUntil)) || 0;
     this.hostDevices = Array.isArray(snap.hostDevices) ? snap.hostDevices : [];
   }
 
@@ -562,11 +589,19 @@ class JamRoom {
     }
     if (res.status === 429) {
       const header = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
-      const sec = Math.min(Math.max(Number(header) || 5, 1), 600);
-      this.rateLimitedUntil = this.now() + sec * 1000;
-      this.log.warn(`[spotify] 429 アクセス制限 ${key}: ${sec}秒待ちます`);
+      const text = await res.text().catch(() => '');
+      // 回数の上限(QUOTA_EXCEEDED)は普通の制限より長い。どちらもSpotifyが指定した時間は必ず待つ
+      const quota = /QUOTA_EXCEEDED/i.test(text);
+      this.rateLimitStreak++;
+      const fallback = quota ? 3600 : Math.min(5 * 2 ** (this.rateLimitStreak - 1), 600);
+      const sec = Math.min(Math.max(Number(header) || fallback, 1), MAX_RATE_LIMIT_SEC);
+      this.rateLimitedUntil = Math.max(this.rateLimitedUntil, this.now() + sec * 1000);
+      this.log.warn(`[spotify] 429 アクセス制限 ${key}: ${sec}秒待ちます${quota ? '(回数の上限)' : ''} ${text.slice(0, 200)}`);
+      this.persist();
+      this.onChange();
       throw this.rateLimitError();
     }
+    this.rateLimitStreak = 0;
     if (res.status === 204) return null;
     const text = await res.text();
     if (!res.ok) {
@@ -598,10 +633,43 @@ class JamRoom {
   }
 
   rateLimitError() {
-    const sec = Math.max(1, Math.ceil((this.rateLimitedUntil - this.now()) / 1000));
-    const err = new Error(`Spotifyへのアクセスが多すぎるため、${sec}秒ほど待っています`);
+    const wait = formatWait(this.rateLimitedUntil - this.now());
+    const err = new Error(`Spotifyから「アクセスが多すぎる」と言われたため、${wait}待っています(時間が来たら自動で再開します)`);
     err.status = 429;
     return err;
+  }
+
+  /** Spotifyに止められている残り時間(止められていなければ0) */
+  rateLimitRemainingMs() {
+    return Math.max(0, this.rateLimitedUntil - this.now());
+  }
+
+  /** 再生中の曲が終わるまでの時間の見込み(分からなければ null) */
+  msUntilTrackEnd() {
+    const p = this.playback;
+    if (!p || !p.active || !p.isPlaying || !p.track || !p.track.durationMs) return null;
+    return p.track.durationMs - (p.progressMs || 0) - (this.now() - (p.fetchedAt || this.now()));
+  }
+
+  /**
+   * 友だちのライブラリの取得結果を少しの間覚えておく。
+   * 長いプレイリストを開き直すたびに何十回もSpotifyへ聞くと、アクセス制限にかかりやすいため
+   */
+  async guestCached(g, key, fn) {
+    const k = `${g.id || String(g.access_token || '').slice(-16)}|${key}`;
+    const hit = this.guestCache.get(k);
+    if (hit && this.now() - hit.at < GUEST_CACHE_MS) return hit.value;
+    const value = await fn();
+    this.guestCache.delete(k);
+    this.guestCache.set(k, { at: this.now(), value });
+    while (this.guestCache.size > MAX_GUEST_CACHE) this.guestCache.delete(this.guestCache.keys().next().value);
+    return value;
+  }
+
+  /** お気に入りに追加したら、覚えておいたお気に入り一覧を捨てる */
+  forgetGuestCache(g, prefix) {
+    const head = `${g.id || String(g.access_token || '').slice(-16)}|${prefix}`;
+    for (const k of [...this.guestCache.keys()]) if (k.startsWith(head)) this.guestCache.delete(k);
   }
 
   api(pathname, opts) {
@@ -1271,6 +1339,8 @@ class JamRoom {
             skippedCount: fb.tracks.filter((t) => !isPlayableEntry(t)).length,
           }
         : null,
+      // Spotifyに止められている間は、再開までの残り時間を画面に出す
+      rateLimitMs: this.rateLimitRemainingMs() || null,
       // ホスト画面で消された端末(公開してよい印だけ)。本人の画面が「外されました」と気づくため
       removed: Object.entries(this.removedMembers)
         .filter(([, at]) => this.now() - at < REMOVED_NOTICE_MS)
@@ -1380,7 +1450,7 @@ class JamRoom {
       if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
       return json({ error: 'not found' }, 404);
     } catch (e) {
-      return json({ error: String((e && e.message) || e) }, 500);
+      return json({ error: String((e && e.message) || e) }, e && e.status === 429 ? 429 : 500);
     }
   }
 
@@ -1801,6 +1871,7 @@ class JamRoom {
         throw e;
       }
     }
+    this.forgetGuestCache(g, 'liked:');
     return json({ ok: true });
   }
 
@@ -1838,15 +1909,18 @@ class JamRoom {
     const g = this.guestOf(query);
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
-    const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`);
-    const items = (r && r.items) || [];
-    return json({
-      tracks: extractTracks(r),
-      total: r && r.total,
-      // limitが自動で下げられてもページ送りがずれないよう、実際の取得件数で進める
-      nextOffset:
-        items.length && r && (r.next || (typeof r.total === 'number' && offset + items.length < r.total)) ? offset + items.length : null,
+    const result = await this.guestCached(g, `liked:${offset}`, async () => {
+      const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`);
+      const items = (r && r.items) || [];
+      return {
+        tracks: extractTracks(r),
+        total: r && r.total,
+        // limitが自動で下げられてもページ送りがずれないよう、実際の取得件数で進める
+        nextOffset:
+          items.length && r && (r.next || (typeof r.total === 'number' && offset + items.length < r.total)) ? offset + items.length : null,
+      };
     });
+    return json(result);
   }
 
   async guestPlaylists(query) {
@@ -1854,19 +1928,22 @@ class JamRoom {
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     await this.ensureGuestId(g);
-    const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`);
-    const own = ownPlaylistsOnly(r.items, g.id);
-    return json({
-      playlists: own.map((p) => ({
-        id: p.id,
-        name: p.name,
-        image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
-        count: playlistTrackCount(p),
-      })),
-      // 他の人が作ったプレイリスト(フォロー中など)はSpotifyの制限で中身を読めないため隠した件数
-      hidden: (r.items || []).filter(Boolean).length - own.length,
-      nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+    const result = await this.guestCached(g, `playlists:${offset}`, async () => {
+      const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`);
+      const own = ownPlaylistsOnly(r.items, g.id);
+      return {
+        playlists: own.map((p) => ({
+          id: p.id,
+          name: p.name,
+          image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
+          count: playlistTrackCount(p),
+        })),
+        // 他の人が作ったプレイリスト(フォロー中など)はSpotifyの制限で中身を読めないため隠した件数
+        hidden: (r.items || []).filter(Boolean).length - own.length,
+        nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+      };
     });
+    return json(result);
   }
 
   async guestPlaylistTracks(query) {
@@ -1875,13 +1952,16 @@ class JamRoom {
     const id = String(query.id || '');
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return json({ error: 'プレイリストIDが不正です' }, 400);
-    const page = await this.fetchPlaylistPage(g, id, offset);
+    const result = await this.guestCached(g, `pl:${id}:${offset}`, async () => {
+      const page = await this.fetchPlaylistPage(g, id, offset);
+      return { tracks: extractPlaylistEntries(page, offset, id), nextOffset: nextPlaylistOffset(page, offset) };
+    });
     if (this.tokens && !this.hostProfile) await this.warmUp();
     return json({
-      tracks: extractPlaylistEntries(page, offset, id),
+      tracks: result.tracks,
       // ローカルファイルの曲はホストの端末にしか無いので、ホスト本人のプレイリストからだけ追加できる
       localAllowed: this.isHostAccount(g),
-      nextOffset: nextPlaylistOffset(page, offset),
+      nextOffset: result.nextOffset,
     });
   }
 

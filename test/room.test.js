@@ -705,6 +705,98 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual((await rm('host-phone', ownerKey('hana-phone'))).status, 200);
   });
 
+  console.log('Spotifyのアクセス制限(長い待ち時間)');
+
+  const plItemsShort = () => [
+    { track: { id: 'X1', uri: 'spotify:track:X1', name: 'X1', artists: [{ name: 'a' }], duration_ms: 1000 } },
+    { track: { id: 'X2', uri: 'spotify:track:X2', name: 'X2', artists: [{ name: 'a' }], duration_ms: 1000 } },
+  ];
+  const limitRoom = (respond) => {
+    let clock = 1_000_000;
+    const calls = [];
+    const r = newRoom({
+      now: () => clock,
+      fetch: async (url, opts = {}) => {
+        const u = new URL(url);
+        calls.push(`${opts.method || 'GET'} ${u.pathname.replace(/^\/v1/, '')}${u.search}`);
+        return respond(calls[calls.length - 1]);
+      },
+    });
+    r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3 };
+    return { r, calls, tick: (ms) => (clock += ms) };
+  };
+  const tooMany = (retryAfter, body = '') =>
+    new Response(body, { status: 429, headers: retryAfter == null ? {} : { 'Retry-After': String(retryAfter) } });
+
+  await test('Spotifyが何時間も待てと言ったら、10分で切り上げずにその時間まで一切呼ばない(再起動しても)', async () => {
+    let limited = true;
+    const { r, calls, tick } = limitRoom(() => (limited ? tooMany(68167) : new Response(JSON.stringify({ items: [] }), { status: 200 })));
+    let res = await r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(res.status, 429, JSON.stringify(res.json));
+    assert.ok(res.json.error.includes('約18時間57分'), res.json.error);
+    assert.strictEqual(calls.length, 1);
+    const st = r.stateJson();
+    assert.ok(st.rateLimitMs > 68000 * 1000, '画面に残り時間が出ない: ' + st.rateLimitMs);
+    // 以前は600秒で切り上げて再試行していた(その再試行で制限が延びることがある)
+    tick(601 * 1000);
+    res = await r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(res.status, 429);
+    await r.pollTick();
+    assert.strictEqual(calls.length, 1, '制限中にSpotifyを呼んだ: ' + calls.join(' | '));
+    assert.ok(/待っています/.test(r.pollErr), r.pollErr);
+    // 保存→復元(再起動・更新の反映)しても待ち続ける
+    const b = newRoom({ now: () => 1_000_000 + 602 * 1000, fetch: async () => { throw new Error('呼んではいけない'); } });
+    b.restore(JSON.parse(JSON.stringify(r.snapshot())));
+    b.tokens = r.tokens;
+    await b.pollTick();
+    assert.ok(/待っています/.test(b.pollErr), String(b.pollErr));
+    // 時間が来たら再開し、表示も消える
+    tick(68167 * 1000);
+    limited = false;
+    res = await r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.strictEqual(r.stateJson().rateLimitMs, null);
+  });
+
+  await test('回数の上限(QUOTA_EXCEEDED)で待ち時間の指定が無ければ1時間待つ。指定が無い普通の制限は少しずつ長く待つ', async () => {
+    const q = limitRoom(() => tooMany(null, JSON.stringify({ error: { status: 429, message: 'quota', reason: 'QUOTA_EXCEEDED' } })));
+    await q.r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(q.r.rateLimitRemainingMs(), 3600 * 1000);
+
+    let ok = false;
+    const n = limitRoom(() => (ok ? new Response(JSON.stringify({ items: [] }), { status: 200 }) : tooMany(null)));
+    await n.r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(n.r.rateLimitRemainingMs(), 5000);
+    n.tick(5000);
+    await n.r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(n.r.rateLimitRemainingMs(), 10000, '続けて止められたら長く待つ');
+    n.tick(10000);
+    ok = true;
+    await n.r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.strictEqual(n.r.rateLimitStreak, 0);
+  });
+
+  await test('友だちのプレイリストを開き直しても、少しの間はSpotifyへ聞き直さない(お気に入りは追加したら聞き直す)', async () => {
+    const { r, calls } = libRoom((c) => {
+      if (c.startsWith('GET /playlists/P1/items')) return ok({ items: plItemsShort(), next: null, offset: 0, total: 2 });
+      if (c.startsWith('GET /me/tracks')) return ok({ items: plItemsShort(), next: null, total: 2 });
+      if (c.startsWith('PUT /me/library')) return ok();
+      return err(404, 'Not found');
+    });
+    r.guests.g1 = guestTok('user-library-read user-library-modify playlist-read-private');
+    for (let i = 0; i < 3; i++) {
+      const res = await r.handle(req({ path: '/api/my/playlist-tracks', query: { clientId: 'g1', id: 'P1', offset: '0' } }));
+      assert.strictEqual(res.json.tracks.length, 2);
+    }
+    assert.strictEqual(calls.filter((c) => c.includes('/playlists/P1')).length, 1, calls.join(' | '));
+    await r.handle(req({ path: '/api/my/liked', query: { clientId: 'g1' } }));
+    await r.handle(req({ path: '/api/my/liked', query: { clientId: 'g1' } }));
+    assert.strictEqual(calls.filter((c) => c.startsWith('GET /me/tracks')).length, 1);
+    await r.handle(req({ method: 'POST', path: '/api/my/save', body: { clientId: 'g1', uri: 'spotify:track:Z' } }));
+    await r.handle(req({ path: '/api/my/liked', query: { clientId: 'g1' } }));
+    assert.strictEqual(calls.filter((c) => c.startsWith('GET /me/tracks')).length, 2, '追加した曲がお気に入り一覧に出ない');
+  });
+
   console.log('長いプレイリスト');
 
   const plItems = (from, n) => Array.from({ length: n }, (_, i) => ({ track: { id: 'T' + (from + i), uri: 'spotify:track:T' + (from + i), name: 'S' + (from + i), artists: [{ name: 'a' }], duration_ms: 1000 } }));
