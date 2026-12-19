@@ -8,7 +8,7 @@
  */
 
 const assert = require('assert');
-const { extractTracks, extractPlaylistEntries, sameUri, playlistTrackCount, parsePlaylistId } = require('../core/room.js');
+const { extractTracks, extractPlaylistEntries, sameUri, playlistTrackCount, parsePlaylistId, nextPlaylistOffset } = require('../core/room.js');
 
 let failures = 0;
 function test(name, fn) {
@@ -142,6 +142,23 @@ test('URL・クエリ付きURL・URI・生IDのいずれも解釈できる', () 
   assert.strictEqual(parsePlaylistId(`spotify:playlist:${id}`), id);
   assert.strictEqual(parsePlaylistId(id), id);
   assert.strictEqual(parsePlaylistId(''), null);
+});
+
+test('長いプレイリスト: 「次のページ」の印がどこにあっても続きを読む', () => {
+  const items = Array.from({ length: 50 }, (_, i) => ({ track: track('T' + i, 'S' + i) }));
+  // いつもの形(印が一番外)
+  assert.strictEqual(nextPlaylistOffset({ items, next: 'https://x', offset: 0, total: 120 }, 0), 50);
+  // 曲の並びが入れ子(印も入れ子の中) … 以前はここで続きが無いと判断して途中で切れていた
+  assert.strictEqual(nextPlaylistOffset({ items: { items, next: 'https://x', offset: 50, total: 120 } }, 50), 100);
+  // 印が無くても、全体の件数より手前なら続きがある
+  assert.strictEqual(nextPlaylistOffset({ items, offset: 0, total: 120 }, 0), 50);
+  // 最後のページ
+  assert.strictEqual(nextPlaylistOffset({ items: items.slice(0, 20), next: null, offset: 100, total: 120 }, 100), null);
+  // 1ページが50曲より少なく返ってきても(上限の引き下げ)、実際の件数で進める
+  assert.strictEqual(nextPlaylistOffset({ items: items.slice(0, 10), next: 'https://x', offset: 0, total: 120 }, 0), 10);
+  // プレイリスト本体の形(曲は tracks の中)
+  assert.strictEqual(nextPlaylistOffset({ name: 'PL', tracks: { items, next: 'https://x', offset: 0, total: 300 } }, 0), 50);
+  assert.strictEqual(nextPlaylistOffset({ items: [], next: 'https://x' }, 0), null, '空のページで止まらないと無限に読み続ける');
 });
 
 console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);

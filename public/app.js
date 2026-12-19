@@ -53,11 +53,55 @@ function countLabel(count) {
 // ---------------------------------------------------------------------------
 
 let accessCode = localStorage.getItem('jam.code') || '';
+/** ホスト用の合言葉(ホスト画面で入れたときだけ、この端末に覚えておく) */
+let hostCode = localStorage.getItem('jam.hostCode') || '';
 
 /** 画面遷移するリンク(ログイン等)に合言葉を付ける */
 function withCode(url) {
-  if (!accessCode) return url;
-  return url + (url.includes('?') ? '&' : '?') + 'code=' + encodeURIComponent(accessCode);
+  const params = [];
+  if (accessCode) params.push('code=' + encodeURIComponent(accessCode));
+  if (hostCode) params.push('hostCode=' + encodeURIComponent(hostCode));
+  if (!params.length) return url;
+  return url + (url.includes('?') ? '&' : '?') + params.join('&');
+}
+
+let hostCodeWaiters = [];
+function showHostCodeModal(wrong) {
+  $('host-code-modal').classList.remove('hidden');
+  $('host-code-error').classList.toggle('hidden', !wrong);
+  $('host-code-input').value = '';
+  $('host-code-input').focus();
+  return new Promise((resolve, reject) => hostCodeWaiters.push({ resolve, reject }));
+}
+function closeHostCodeModal(ok) {
+  $('host-code-modal').classList.add('hidden');
+  const waiters = hostCodeWaiters;
+  hostCodeWaiters = [];
+  waiters.forEach((w) => (ok ? w.resolve() : w.reject(new Error('ホスト用の合言葉が必要です'))));
+}
+$('host-code-save').addEventListener('click', () => {
+  const v = $('host-code-input').value.trim();
+  if (!v) return;
+  hostCode = v;
+  try {
+    localStorage.setItem('jam.hostCode', hostCode);
+  } catch { /* 保存できなくても、開いている間は使える */ }
+  closeHostCodeModal(true);
+});
+$('host-code-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('host-code-save').click();
+});
+$('host-code-cancel').addEventListener('click', () => {
+  closeHostCodeModal(false);
+  location.hash = '';
+});
+
+/** この端末に覚えたホスト用の合言葉を消す(人にスマホを貸すときなど) */
+function forgetHostCode() {
+  hostCode = '';
+  try {
+    localStorage.removeItem('jam.hostCode');
+  } catch { /* 無視 */ }
 }
 
 let codeWaiters = [];
@@ -84,14 +128,18 @@ $('code-input').addEventListener('keydown', (e) => {
 });
 
 async function jsonFetch(url, opts = {}) {
-  const res = await fetch(url, {
-    ...opts,
-    headers: { ...(opts.headers || {}), 'x-access-code': accessCode },
-  });
+  const headers = { ...(opts.headers || {}), 'x-access-code': accessCode };
+  if (hostCode) headers['x-host-code'] = hostCode;
+  const res = await fetch(url, { ...opts, headers });
   const json = await res.json().catch(() => ({}));
   if (res.status === 401 && json.needCode) {
     // 合言葉が未入力・間違い → 入力してもらってからやり直す
     await showCodeModal(!!accessCode);
+    return jsonFetch(url, opts);
+  }
+  if (res.status === 403 && json.needHostCode) {
+    // ホスト用の合言葉が未入力・間違い → 入力してもらってからやり直す(やめたらエラー)
+    await showHostCodeModal(!!hostCode);
     return jsonFetch(url, opts);
   }
   if (!res.ok) throw Object.assign(new Error(json.error || 'エラーが発生しました'), { data: json, status: res.status });
@@ -171,7 +219,10 @@ renderMe();
 
 async function loadGuestStatus() {
   try {
+    const wasConnected = guest.connected;
     guest = await jsonFetch('/api/me?clientId=' + clientId);
+    // ホストにログアウトさせられた等で連携が切れていたら、自分のライブラリの一覧を片付ける
+    if (wasConnected && !guest.connected) resetGuestLibrary();
     if (guest.connected && !myName && guest.name) {
       // Spotifyの表示名を名前の候補にする(他の人が使っていたら名前入力のまま)
       if (!(await registerName(guest.name))) $('name-modal').classList.add('hidden');
@@ -228,7 +279,16 @@ document.addEventListener('click', async (e) => {
     return alert(err.message);
   }
   guest = { connected: false, name: null, regRequested: guest.regRequested };
-  // 自分のライブラリから読み込んだ一覧と、お気に入りの印を消す
+  resetGuestLibrary();
+  renderConnectAreas();
+  render();
+});
+
+/** 自分のライブラリから読み込んだ一覧と、お気に入りの印を消す(ログアウトしたとき) */
+function resetGuestLibrary() {
+  plLoadToken++; // 読み込み途中のプレイリストがあれば止める
+  likedToken++;
+  likedLoading = false;
   likedLoaded = false;
   likedTracks = [];
   playlistsLoaded = false;
@@ -241,8 +301,15 @@ document.addEventListener('click', async (e) => {
   $('pl-back-row').classList.add('hidden');
   $('pl-tools').classList.add('hidden');
   savedMap.clear();
-  renderConnectAreas();
-  render();
+}
+
+/** 自分のライブラリを読もうとして「未連携」と言われたら(ホストにログアウトさせられた等)、表示を直す */
+function onGuestError(e) {
+  if (e && e.status === 409) loadGuestStatus();
+}
+// 別のアプリから戻ってきたときに、連携が切れていないか確かめる
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && guest.connected) loadGuestStatus();
 });
 
 // ---- Dashboardへの登録のお願い(メールアドレスをホストに送る) ----
@@ -636,57 +703,74 @@ const LOCAL_NOT_ALLOWED =
  * 曲の一覧を表示する。opts.localAllowed はローカルファイルの曲を追加できるか
  * (ホスト本人のSpotifyで連携しているときだけ)。
  */
+function addRowHtml(t, i, opts) {
+  const blocked = t.local && !opts.localAllowed;
+  return `<li${blocked ? ' class="unavailable"' : ''}>
+    <img src="${esc(t.image || '')}" alt="" onerror="this.style.visibility='hidden'">
+    <div class="t-main">
+      <div class="t-name">${esc(t.name)}</div>
+      <div class="t-artist">${esc(t.artists)}</div>
+    </div>
+    ${t.local ? '<span class="tag local">ローカル</span>' : ''}
+    ${blocked
+      ? `<button class="btn-add btn-blocked" data-local-info="${i}" aria-label="追加できない理由">？</button>`
+      : `<button class="btn-add" data-add="${i}">＋</button>`}
+  </li>`;
+}
+
+/** 曲の一覧を描く(＋で追加できる)。tracks はこの一覧が持ち、後から appendAddList で足せる */
 function renderAddList(container, tracks, opts = {}) {
-  container.innerHTML = tracks
-    .map((t, i) => {
-      const blocked = t.local && !opts.localAllowed;
-      return `<li${blocked ? ' class="unavailable"' : ''}>
-        <img src="${esc(t.image || '')}" alt="" onerror="this.style.visibility='hidden'">
-        <div class="t-main">
-          <div class="t-name">${esc(t.name)}</div>
-          <div class="t-artist">${esc(t.artists)}</div>
-        </div>
-        ${t.local ? '<span class="tag local">ローカル</span>' : ''}
-        ${blocked
-          ? `<button class="btn-add btn-blocked" data-local-info="${i}" aria-label="追加できない理由">？</button>`
-          : `<button class="btn-add" data-add="${i}">＋</button>`}
-      </li>`;
-    })
-    .join('');
-  container.querySelectorAll('[data-local-info]').forEach((btn) => {
-    btn.addEventListener('click', () => alert(LOCAL_NOT_ALLOWED));
-  });
-  container.querySelectorAll('[data-add]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      if (!myName) return showNameModal();
-      if (btn.disabled) return;
-      const t = tracks[Number(btn.dataset.add)];
-      // 送信中だけ押せなくする(二度押しで意図せず2回入るのを防ぐ)。
-      // 追加できたら少しの間 ✓ を見せて、また＋に戻す(同じ曲をもう一度入れたいこともあるため)
-      btn.disabled = true;
-      btn.textContent = '…';
-      try {
-        await jsonFetch('/api/queue', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...t, user: myName, clientId }),
-        });
-        btn.textContent = '✓';
-        btn.classList.add('added');
-        setTimeout(() => {
-          btn.textContent = '＋';
-          btn.classList.remove('added');
-          btn.disabled = false;
-        }, 1200);
-      } catch (e) {
-        btn.disabled = false;
-        btn.textContent = '＋';
-        if (e.data && e.data.needName) showNameModal(e.message);
-        else alert(e.message);
-      }
-    });
-  });
+  container._addTracks = tracks;
+  container._addOpts = opts;
+  container.innerHTML = tracks.map((t, i) => addRowHtml(t, i, opts)).join('');
+  bindAddList(container);
   applyListHeight();
+}
+
+/** 一覧の後ろに曲を足す(長いプレイリストを読み込みながら表示する。スクロール位置はそのまま) */
+function appendAddList(container, more) {
+  const tracks = container._addTracks;
+  const from = tracks.length;
+  tracks.push(...more);
+  container.insertAdjacentHTML('beforeend', more.map((t, i) => addRowHtml(t, from + i, container._addOpts)).join(''));
+}
+
+/** ＋ボタンの処理(一覧ごとに1回だけ登録する) */
+function bindAddList(container) {
+  if (container._addBound) return;
+  container._addBound = true;
+  container.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-local-info]')) return alert(LOCAL_NOT_ALLOWED);
+    const btn = e.target.closest('[data-add]');
+    if (!btn || !container._addTracks) return;
+    if (!myName) return showNameModal();
+    if (btn.disabled) return;
+    const t = container._addTracks[Number(btn.dataset.add)];
+    if (!t) return;
+    // 送信中だけ押せなくする(二度押しで意図せず2回入るのを防ぐ)。
+    // 追加できたら少しの間 ✓ を見せて、また＋に戻す(同じ曲をもう一度入れたいこともあるため)
+    btn.disabled = true;
+    btn.textContent = '…';
+    try {
+      await jsonFetch('/api/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...t, user: myName, clientId }),
+      });
+      btn.textContent = '✓';
+      btn.classList.add('added');
+      setTimeout(() => {
+        btn.textContent = '＋';
+        btn.classList.remove('added');
+        btn.disabled = false;
+      }, 1200);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '＋';
+      if (err.data && err.data.needName) showNameModal(err.message);
+      else alert(err.message);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -792,8 +876,14 @@ let likedLoaded = false;
 let likedTracks = [];
 let likedNextOffset = null;
 
+let likedLoading = false;
+let likedToken = 0; // ログアウトしたら、読み込み途中の結果は捨てる
+
 async function loadLiked(offset) {
+  if (likedLoading) return;
+  const token = likedToken;
   likedLoaded = true;
+  likedLoading = true;
   const list = $('liked-list');
   if (offset === 0) {
     likedTracks = [];
@@ -801,17 +891,32 @@ async function loadLiked(offset) {
   }
   try {
     const json = await jsonFetch(`/api/my/liked?clientId=${clientId}&offset=${offset}`);
-    likedTracks = likedTracks.concat(json.tracks);
+    if (token !== likedToken) return;
+    if (offset === 0) {
+      likedTracks = json.tracks.slice();
+      renderAddList(list, likedTracks);
+    } else {
+      appendAddList(list, json.tracks);
+    }
     likedNextOffset = json.nextOffset;
-    renderAddList(list, likedTracks);
     $('liked-more').classList.toggle('hidden', likedNextOffset == null);
   } catch (e) {
-    list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
+    if (token !== likedToken) return;
+    if (offset === 0) list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
+    else alert(e.message);
+    onGuestError(e);
+  } finally {
+    if (token === likedToken) likedLoading = false;
   }
 }
 
 $('liked-more').addEventListener('click', () => {
   if (likedNextOffset != null) loadLiked(likedNextOffset);
+});
+// 一覧の下の方までスクロールしたら、続きを自動で読み込む(「もっと見る」を押さなくてよい)
+$('liked-list').addEventListener('scroll', () => {
+  const el = $('liked-list');
+  if (likedNextOffset != null && el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadLiked(likedNextOffset);
 });
 
 // ---------------------------------------------------------------------------
@@ -937,6 +1042,7 @@ async function loadPlaylists() {
     showPlaylistList();
   } catch (e) {
     list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
+    onGuestError(e);
   }
 }
 
@@ -950,33 +1056,65 @@ function showPlaylistList() {
   renderPlaylistPicker(guestPicker);
 }
 
-async function openPlaylist(p, offset = 0) {
+/** 読み込み中のプレイリストを見分ける番号(別のプレイリストを開いたら、前の読み込みは捨てる) */
+let plLoadToken = 0;
+/** 一度に続けて読み込むページ数の上限(1ページ最大50曲。これを超える分は「もっと見る」で続ける) */
+const PL_AUTO_PAGES = 60;
+
+async function openPlaylist(p) {
+  const token = ++plLoadToken;
   currentPlaylist = p;
+  plTracks = [];
   $('pl-tools').classList.add('hidden');
   $('pl-back-row').classList.remove('hidden');
+  $('pl-more').classList.add('hidden');
   $('pl-title').textContent = p.name;
-  const list = $('pl-list');
-  if (offset === 0) {
-    plTracks = [];
-    list.innerHTML = '<li class="muted">読み込み中…</li>';
-  }
-  try {
-    const json = await jsonFetch(
-      `/api/my/playlist-tracks?clientId=${clientId}&id=${p.id}&offset=${offset}`
-    );
-    plTracks = plTracks.concat(json.tracks);
-    plNextOffset = json.nextOffset;
-    plLocalAllowed = !!json.localAllowed;
-    renderAddList(list, plTracks, { localAllowed: plLocalAllowed });
-    $('pl-more').classList.toggle('hidden', plNextOffset == null);
-  } catch (e) {
-    list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
-  }
+  $('pl-list').innerHTML = '<li class="muted">読み込み中…</li>';
+  await loadPlaylistPages(p, 0, token);
 }
 
-$('pl-back').addEventListener('click', () => showPlaylistList());
+/**
+ * プレイリストの曲を最後まで続けて読み込み、届いた分から順に表示する。
+ * (以前は50曲ずつで「もっと見る」を押す必要があり、長いプレイリストが途中で切れているように見えた)
+ */
+async function loadPlaylistPages(p, offset, token) {
+  const list = $('pl-list');
+  let pages = 0;
+  try {
+    while (offset != null && pages < PL_AUTO_PAGES) {
+      const json = await jsonFetch(`/api/my/playlist-tracks?clientId=${clientId}&id=${p.id}&offset=${offset}`);
+      if (token !== plLoadToken) return; // 別のプレイリストを開いた・一覧に戻った
+      plLocalAllowed = !!json.localAllowed;
+      if (offset === 0) {
+        plTracks = json.tracks.slice();
+        renderAddList(list, plTracks, { localAllowed: plLocalAllowed });
+      } else {
+        appendAddList(list, json.tracks);
+      }
+      offset = json.nextOffset;
+      pages++;
+      $('pl-title').textContent = `${p.name}（${plTracks.length}曲${offset != null ? '・読み込み中…' : ''}）`;
+    }
+    if (!plTracks.length) list.innerHTML = '<li class="muted">このプレイリストに追加できる曲はありません</li>';
+  } catch (e) {
+    if (token !== plLoadToken) return;
+    if (!plTracks.length) list.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
+    else alert('続きの読み込みに失敗しました: ' + e.message + '\n「もっと見る」でもう一度読み込めます');
+    onGuestError(e);
+  }
+  plNextOffset = offset;
+  $('pl-more').classList.toggle('hidden', plNextOffset == null);
+  $('pl-title').textContent = `${p.name}（${plTracks.length}曲${plNextOffset != null ? '・続きあり' : ''}）`;
+}
+
+$('pl-back').addEventListener('click', () => {
+  plLoadToken++;
+  showPlaylistList();
+});
 $('pl-more').addEventListener('click', () => {
-  if (currentPlaylist && plNextOffset != null) openPlaylist(currentPlaylist, plNextOffset);
+  if (!currentPlaylist || plNextOffset == null) return;
+  $('pl-more').classList.add('hidden');
+  loadPlaylistPages(currentPlaylist, plNextOffset, plLoadToken);
 });
 
 // ---------------------------------------------------------------------------
@@ -1122,7 +1260,7 @@ function agoLabel(at, now) {
   return `${Math.floor(h / 24)}日前`;
 }
 
-function memberRow(m, now) {
+function memberRow(m, now, canKick) {
   const tags = [];
   if (m.key === myOwner) tags.push('<span class="tag mine">あなた</span>');
   if (m.host) tags.push('<span class="tag host">ホスト</span>');
@@ -1131,14 +1269,21 @@ function memberRow(m, now) {
   sub.push(m.spotify ? `🎧 ${esc(m.spotify)}` : m.host ? '🎵 ホストとしてSpotifyにログイン中' : 'Spotify連携なし');
   if (m.pending) sub.push(`リクエスト待ち ${m.pending}曲`);
   if (m.played) sub.push(`最近流れた ${m.played}曲`);
+  const name = m.name || (m.host ? 'ホスト' : '（名前未設定）');
+  const kick = m.spotify && canKick
+    ? `<button class="btn btn-small btn-kick" data-kick="${esc(m.key)}" data-kick-name="${esc(name)}">ログアウトさせる</button>`
+    : '';
   return `<li>
     <span class="m-dot${m.online ? ' on' : ''}"></span>
     <div class="m-main">
-      <div class="m-name">${esc(m.name || (m.host ? 'ホスト' : '（名前未設定）'))}</div>
+      <div class="m-name">${esc(name)}</div>
       <div class="m-sub">${sub.join('・')}</div>
+      ${tags.length ? `<div class="m-tags">${tags.join('')}</div>` : ''}
     </div>
-    ${tags.join('')}
-    <span class="m-when${m.online ? ' on' : ''}">${m.online ? '開いている' : esc(agoLabel(m.lastSeen, now))}</span>
+    <div class="m-side">
+      <span class="m-when${m.online ? ' on' : ''}">${m.online ? '開いている' : esc(agoLabel(m.lastSeen, now))}</span>
+      ${kick}
+    </div>
   </li>`;
 }
 
@@ -1176,11 +1321,15 @@ function renderMembers(r) {
   const online = r.members.filter((m) => m.online).length;
   const linked = r.members.filter((m) => m.spotify).length;
   $('members-count').textContent = `（今開いている ${online}人・Spotify連携 ${linked}人）`;
+  const warn = r.hostCodeSet
+    ? ''
+    : '<div class="banner">⚠️ ホスト用の合言葉がまだ設定されていません。今はみんな用の合言葉でもホスト画面が開けます。</div>';
   const html =
+    warn +
     regRequestsHtml(r) +
     '\u0000' +
     (r.members.length
-      ? r.members.map((m) => memberRow(m, r.now)).join('')
+      ? r.members.map((m) => memberRow(m, r.now, r.isHostDevice)).join('')
       : '<li class="muted">まだ誰もいません</li>');
   // 中身が変わったときだけ描き直す(押している最中にボタンが消えないように)
   if (html === lastMembersHtml) return;
@@ -1226,6 +1375,38 @@ async function copyText(text) {
     return ok;
   }
 }
+
+// ホスト画面から、その人のSpotify連携を解除する(勝手にログアウトさせる)
+$('members').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-kick]');
+  if (!btn) return;
+  const ok = confirm(
+    `${btn.dataset.kickName} さんのSpotify連携を解除（ログアウト）しますか？\n\n` +
+      '・お気に入り・プレイリストから選べなくなります（リクエストした曲はそのまま）\n' +
+      '・本人はまた連携し直せます。完全に使えなくするには、Spotify Dashboard の User Management からも外してください'
+  );
+  if (!ok) return;
+  btn.disabled = true;
+  try {
+    await jsonFetch('/api/host/kick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, key: btn.dataset.kick }),
+    });
+    lastMembersHtml = '';
+    loadMembers();
+  } catch (err) {
+    btn.disabled = false;
+    alert(err.message);
+  }
+});
+
+$('forget-host-code').addEventListener('click', (e) => {
+  e.preventDefault();
+  if (!confirm('この端末に覚えているホスト用の合言葉を消しますか？（次にホスト画面を開くとき、また入力が必要になります）')) return;
+  forgetHostCode();
+  location.hash = '';
+});
 
 $('reg-requests').addEventListener('click', async (e) => {
   const copyBtn = e.target.closest('[data-copy-email]');

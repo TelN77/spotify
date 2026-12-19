@@ -51,6 +51,7 @@ export class JamRoomDO {
       clientId: env.SPOTIFY_CLIENT_ID,
       clientSecret: env.SPOTIFY_CLIENT_SECRET,
       accessCode: env.ACCESS_CODE,
+      hostCode: env.HOST_CODE,
       // テスト時に偽のSpotifyへ向けるための設定(通常は未設定)
       accountsBase: env.SPOTIFY_ACCOUNTS_BASE,
       apiBase: env.SPOTIFY_API_BASE,
@@ -77,10 +78,11 @@ export class JamRoomDO {
   async fetch(request) {
     const url = new URL(request.url);
     const code = request.headers.get('x-access-code') || url.searchParams.get('code') || '';
+    const hostCode = request.headers.get('x-host-code') || url.searchParams.get('hostCode') || '';
     this.lastRequestAt = Date.now();
 
     if (url.pathname === '/api/events') {
-      if (!this.room.checkAccess(code)) {
+      if (!this.room.checkAccess(code, hostCode)) {
         return Response.json({ error: '合言葉が違います', needCode: true }, { status: 401 });
       }
       await this.ensureAlarm();
@@ -105,6 +107,7 @@ export class JamRoomDO {
       body,
       origin: url.origin,
       code,
+      hostCode,
     });
     await this.saveIfDirty();
     await this.ensureAlarm();

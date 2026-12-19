@@ -21,6 +21,8 @@ const os = require('os');
 const FAKE_PORT = 9719;
 const WORKER_PORT = 8799;
 const CODE = 'test-code';
+/** ホスト用の合言葉(テスト用の偽物) */
+const HOST_CODE = 'test-host-code';
 const TRACK_MS = 6000; // テストを速く終えるため1曲6秒にする
 const BASE = `http://127.0.0.1:${WORKER_PORT}`;
 const TARGET = process.argv.includes('--pc') ? 'pc' : 'worker';
@@ -62,6 +64,10 @@ function playTrack(uri) {
 /** フォールバックのプレイリスト(3曲目はローカルファイル。この偽の端末には入っている) */
 const LOCAL = 'spotify:local:Me:Mine:L1';
 const PLAYLIST = ['spotify:track:P1', LOCAL, 'spotify:track:P2', 'spotify:track:P3'];
+/** 長いプレイリスト(230曲)。途中に削除済みの曲(中身が null)が混ざり、「次のページ」の印は付けない */
+const LONG_ID = 'LONGPLAYLIST0000001';
+const LONG = Array.from({ length: 230 }, (_, i) => 'spotify:track:L' + i);
+const LONG_REMOVED = new Set([120, 121, 122]);
 const shortName = (uri) => uri.split(':').pop();
 
 const trackObj = (uri) =>
@@ -162,8 +168,19 @@ const fake = http.createServer((req, res) => {
         items: [
           { id: 'MYPLAYLIST000000001', name: 'Mine', owner: { id: 'host', display_name: 'Host' }, images: [] },
           { id: 'OTHERSPLAYLIST00001', name: 'Others', owner: { id: 'someone', display_name: 'X' }, images: [] },
+          { id: LONG_ID, name: 'Long', owner: { id: 'host', display_name: 'Host' }, images: [] },
         ],
         next: null,
+      });
+    }
+    if (p === `/v1/playlists/${LONG_ID}/items`) {
+      const offset = Number(url.searchParams.get('offset') || 0);
+      const limit = Number(url.searchParams.get('limit') || 50);
+      return send(200, {
+        items: LONG.slice(offset, offset + limit).map((uri, i) => ({ item: LONG_REMOVED.has(offset + i) ? null : trackObj(uri) })),
+        offset,
+        limit,
+        total: LONG.length,
       });
     }
     if (/^\/v1\/playlists\/[^/]+\/items$/.test(p)) {
@@ -202,6 +219,7 @@ function startPc(persistDir) {
       SPOTIFY_CLIENT_SECRET: 'test-secret',
       SPOTIFY_REDIRECT_URI: `${BASE}/callback`,
       ACCESS_CODE: CODE,
+      HOST_CODE,
       POLL_INTERVAL_MS: '800',
       SPOTIFY_ACCOUNTS_BASE: `http://127.0.0.1:${FAKE_PORT}`,
       SPOTIFY_API_BASE: `http://127.0.0.1:${FAKE_PORT}/v1`,
@@ -225,6 +243,7 @@ function startWorker(persistDir) {
     '--var', 'SPOTIFY_CLIENT_ID:test-client',
     '--var', 'SPOTIFY_CLIENT_SECRET:test-secret',
     '--var', `ACCESS_CODE:${CODE}`,
+    '--var', `HOST_CODE:${HOST_CODE}`,
     '--var', 'POLL_INTERVAL_MS:800',
     '--var', `SPOTIFY_ACCOUNTS_BASE:http://127.0.0.1:${FAKE_PORT}`,
     '--var', `SPOTIFY_API_BASE:http://127.0.0.1:${FAKE_PORT}/v1`,
@@ -278,6 +297,8 @@ async function stopWorker(child) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const api = (p, opts = {}) =>
   fetch(BASE + p, { ...opts, redirect: 'manual', headers: { 'x-access-code': CODE, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+/** ホスト画面からの操作(ホスト用の合言葉を付ける) */
+const hostApi = (p, opts = {}) => api(p, { ...opts, headers: { 'x-host-code': HOST_CODE, ...(opts.headers || {}) } });
 
 // ---------------------------------------------------------------------------
 
@@ -318,8 +339,19 @@ async function main() {
       assert.strictEqual((await r.json()).needCode, true);
     });
 
-    await step('ホストのログイン(OAuth)が完了する', async () => {
+    await step('ホストの操作は、みんな用の合言葉ではできない(ホスト用の合言葉が必要)', async () => {
+      const r = await api('/api/host/members?clientId=x');
+      assert.strictEqual(r.status, 403);
+      assert.strictEqual((await r.json()).needHostCode, true);
       const login = await fetch(BASE + `/login?code=${CODE}`, { redirect: 'manual' });
+      assert.strictEqual(login.status, 403, 'みんな用の合言葉でホストとしてログインできてしまう');
+      const ok = await hostApi('/api/host/members?clientId=x');
+      assert.strictEqual(ok.status, 200);
+      assert.strictEqual((await ok.json()).hostCodeSet, true);
+    });
+
+    await step('ホストのログイン(OAuth)が完了する', async () => {
+      const login = await fetch(BASE + `/login?code=${CODE}&hostCode=${HOST_CODE}`, { redirect: 'manual' });
       assert.strictEqual(login.status, 302);
       const loc = new URL(login.headers.get('location'));
       assert.strictEqual(loc.pathname, '/authorize');
@@ -340,12 +372,12 @@ async function main() {
     });
 
     await step('ホストのプレイリスト一覧は自分のものだけ', async () => {
-      const j = await (await api('/api/host/playlists')).json();
-      assert.deepStrictEqual(j.playlists.map((p) => p.name), ['Mine']);
+      const j = await (await hostApi('/api/host/playlists')).json();
+      assert.deepStrictEqual(j.playlists.map((p) => p.name), ['Mine', 'Long']);
     });
 
     await step('フォールバックのプレイリストを設定できる(/items を使う)', async () => {
-      const r = await api('/api/playlist', { method: 'POST', body: JSON.stringify({ playlist: 'MYPLAYLIST000000001', name: 'Mine' }) });
+      const r = await hostApi('/api/playlist', { method: 'POST', body: JSON.stringify({ playlist: 'MYPLAYLIST000000001', name: 'Mine' }) });
       const j = await r.json();
       assert.strictEqual(r.status, 200, JSON.stringify(j));
       assert.strictEqual(j.count, 4, 'ローカルファイルを含めて4曲のはず');
@@ -377,6 +409,22 @@ async function main() {
       assert.strictEqual(local.contextUri, 'spotify:playlist:MYPLAYLIST000000001');
       // 偽のSpotifyでは、ゲストもホストと同じアカウント
       assert.strictEqual(j.localAllowed, true);
+    });
+
+    await step('長いプレイリスト(230曲・途中に削除済みの曲あり)も最後まで読める', async () => {
+      const uris = [];
+      let offset = 0;
+      for (let pages = 0; offset != null && pages < 20; pages++) {
+        const r = await api(`/api/my/playlist-tracks?clientId=guest1&id=${LONG_ID}&offset=${offset}`);
+        const j = await r.json();
+        assert.strictEqual(r.status, 200, JSON.stringify(j));
+        uris.push(...j.tracks.map((t) => t.uri));
+        offset = j.nextOffset;
+      }
+      assert.strictEqual(offset, null, '最後まで読み終わらない');
+      assert.strictEqual(uris.length, 230 - LONG_REMOVED.size, `${uris.length}曲しか読めていない`);
+      assert.strictEqual(new Set(uris).size, uris.length, '同じ曲が重複している');
+      assert.strictEqual(uris[uris.length - 1], 'spotify:track:L229');
     });
 
     await step('リクエストを追加できる', async () => {
@@ -414,7 +462,7 @@ async function main() {
       const host = await fetch(BASE + '/host', { redirect: 'manual' });
       assert.strictEqual(host.status, 302);
       assert.ok(host.headers.get('location').endsWith('/#host'), host.headers.get('location'));
-      const members = async () => (await (await api('/api/host/members?clientId=viewer')).json()).members;
+      const members = async () => (await (await hostApi('/api/host/members?clientId=viewer')).json()).members;
       const ken = (list) => list.find((m) => m.name === 'ken');
       const ctrl = new AbortController();
       const r = await fetch(BASE + `/api/events?code=${CODE}&clientId=c3`, { signal: ctrl.signal });
@@ -428,6 +476,18 @@ async function main() {
         online = ken(await members()).online;
       }
       assert.strictEqual(online, false, '画面を閉じても「開いている」のまま');
+    });
+
+    await step('ホスト画面から、友だちのSpotify連携を解除(ログアウト)できる', async () => {
+      const list = (await (await hostApi('/api/host/members?clientId=viewer')).json()).members;
+      const g = list.find((m) => m.spotify);
+      assert.ok(g, '連携中の友だちが一覧に無い: ' + JSON.stringify(list));
+      const denied = await api('/api/host/kick', { method: 'POST', body: JSON.stringify({ clientId: 'c1', key: g.key }) });
+      assert.strictEqual(denied.status, 403, 'みんな用の合言葉で解除できてしまう');
+      const r = await hostApi('/api/host/kick', { method: 'POST', body: JSON.stringify({ clientId: 'viewer', key: g.key }) });
+      assert.strictEqual(r.status, 200, JSON.stringify(await r.json()));
+      const me = await (await api('/api/me?clientId=guest1')).json();
+      assert.strictEqual(me.connected, false, '解除したのに連携したまま');
     });
 
     console.log('  … 画面を誰も開いていない状態で、曲が流れるのを待ちます(約45秒)');
@@ -485,7 +545,7 @@ async function main() {
     });
 
     await step('ホストの連携を解除すると、Spotifyへのアクセスが止まる(再起動後も)', async () => {
-      const r = await api('/api/host/disconnect', { method: 'POST' });
+      const r = await hostApi('/api/host/disconnect', { method: 'POST' });
       assert.strictEqual(r.status, 200);
       const s = await (await api('/api/state')).json();
       assert.strictEqual(s.authorized, false);
@@ -517,4 +577,4 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { fake, player, FAKE_PORT, BASE, CODE, startServer, waitForWorker, stopWorker };
+module.exports = { fake, player, FAKE_PORT, BASE, CODE, HOST_CODE, startServer, waitForWorker, stopWorker };

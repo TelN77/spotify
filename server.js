@@ -63,6 +63,7 @@ const room = new JamRoom({
   clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
   fixedRedirectUri: process.env.SPOTIFY_REDIRECT_URI,
   accessCode: process.env.ACCESS_CODE,
+  hostCode: process.env.HOST_CODE,
   accountsBase: process.env.SPOTIFY_ACCOUNTS_BASE, // テスト用(通常は未設定)
   apiBase: process.env.SPOTIFY_API_BASE, // テスト用(通常は未設定)
   onChange: broadcast,
@@ -95,8 +96,12 @@ function accessCodeOf(req) {
   return req.get('x-access-code') || req.query.code || '';
 }
 
+function hostCodeOf(req) {
+  return req.get('x-host-code') || req.query.hostCode || '';
+}
+
 app.get('/api/events', (req, res) => {
-  if (!room.checkAccess(accessCodeOf(req))) {
+  if (!room.checkAccess(accessCodeOf(req), hostCodeOf(req))) {
     return res.status(401).json({ error: '合言葉が違います', needCode: true });
   }
   res.writeHead(200, {
@@ -125,6 +130,7 @@ app.all(['/login', '/callback', '/api/*'], async (req, res) => {
     body: req.body,
     origin: originOf(req),
     code: accessCodeOf(req),
+    hostCode: hostCodeOf(req),
   });
   if (r.redirect) return res.redirect(r.status || 302, r.redirect);
   if (r.html !== undefined) return res.status(r.status).type('html').send(r.html);

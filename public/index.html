@@ -110,6 +110,9 @@
           Spotifyアプリの「[次に再生]をクリア」で一度空にしてください（APIからは消せません）。
         </div>
       </div>
+      <div class="field muted small-note">
+        <a href="#" id="forget-host-code" style="color:var(--muted)">この端末に覚えたホスト用の合言葉を消す</a>（スマホを人に貸すときなど）
+      </div>
     </div>
   </section>
 
@@ -151,6 +154,18 @@
       <input type="email" id="register-input" maxlength="254" autocomplete="email" inputmode="email" placeholder="例: taro@example.com">
       <button id="register-send" class="btn btn-primary">ホストに送る</button>
       <button id="register-cancel" class="btn">やめる</button>
+    </div>
+  </div>
+
+  <!-- ホスト用の合言葉(ホスト画面を開くとき) -->
+  <div id="host-code-modal" class="modal hidden">
+    <div class="modal-box">
+      <h2>ホスト用の合言葉</h2>
+      <p class="muted">ホスト画面を使うには、ホスト用の合言葉が必要です（みんな用の合言葉とは別です）</p>
+      <p id="host-code-error" class="muted hidden" style="color:#ff9d9a">ホスト用の合言葉が違います</p>
+      <input type="password" id="host-code-input" maxlength="64" autocomplete="off" placeholder="ホスト用の合言葉">
+      <button id="host-code-save" class="btn btn-primary">入る</button>
+      <button id="host-code-cancel" class="btn">やめる（みんなの画面へ）</button>
     </div>
   </div>
 

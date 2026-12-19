@@ -245,7 +245,7 @@ body:not(.view-host) .host-only { display: none !important; }
 .view-link { color: var(--green); font-size: 0.85rem; text-decoration: none; white-space: nowrap; }
 .host-link { display: block; text-align: center; text-decoration: none; margin-top: 0; }
 .small-note { font-size: 0.75rem; margin-top: 6px; }
-input[type="email"] {
+input[type="email"], input[type="password"] {
   background: var(--card2); border: 1px solid #3a3a3a; border-radius: 10px;
   color: var(--text); padding: 10px 12px; font-size: 16px; width: 100%;
 }
@@ -263,7 +263,10 @@ input[type="email"] {
 .m-main { flex: 1; min-width: 0; }
 .m-name { font-size: 0.92rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .m-sub { font-size: 0.75rem; color: var(--muted); }
-.m-when { font-size: 0.72rem; color: var(--muted); flex-shrink: 0; text-align: right; }
+.m-when { font-size: 0.72rem; color: var(--muted); text-align: right; }
+.m-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.m-side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
+.btn-kick { background: #46201f; color: #ff9d9a; padding: 5px 10px; font-size: 0.75rem; }
 .m-when.on { color: var(--green); }
 .tag.host { background: #3a2d10; color: #f5c542; }
 .tag.wait { background: #3d2330; color: #f19ac0; }

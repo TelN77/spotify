@@ -66,7 +66,7 @@ const REG_REQUEST_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_REG_REQUESTS = 30;
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-18.2';
+const APP_VERSION = '2026-12-19.1';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -143,15 +143,32 @@ function extractTracks(page) {
  * ローカルファイルはSpotifyのキューに入れられず「プレイリストのN曲目から再生」でしか流せないので、
  * プレイリスト内の位置(pos)と、そのプレイリスト(contextUri)を付けておく。
  */
+/** プレイリストの応答から、曲の並び(ページ)の部分を探す。応答の形が仕様変更で揺れるため */
+function playlistPager(page) {
+  if (page && Array.isArray(page.items)) return page;
+  if (page && page.tracks && Array.isArray(page.tracks.items)) return page.tracks;
+  if (page && page.items && Array.isArray(page.items.items)) return page.items;
+  return null;
+}
+
+/**
+ * 次のページの開始位置(無ければ null)。
+ * 「次がある」印(next)はページの部分にあることも、応答の一番外にあることもある。
+ * 印が無くても、全体の件数(total)より手前で終わっていれば続きがある
+ */
+function nextPlaylistOffset(page, offset = 0) {
+  const pager = playlistPager(page);
+  if (!pager) return null;
+  const n = pager.items.length;
+  const base = typeof pager.offset === 'number' ? pager.offset : offset;
+  if (n === 0) return null;
+  if (pager.next || (page && page.next)) return base + n;
+  if (typeof pager.total === 'number' && base + n < pager.total) return base + n;
+  return null;
+}
+
 function extractPlaylistEntries(page, offset = 0, playlistId = null) {
-  const pager =
-    page && Array.isArray(page.items)
-      ? page
-      : page && page.tracks && Array.isArray(page.tracks.items)
-        ? page.tracks
-        : page && page.items && Array.isArray(page.items.items)
-          ? page.items
-          : null;
+  const pager = playlistPager(page);
   const entry = (t, pos) => {
     const info = trackInfo(t);
     if (info.local) {
@@ -337,6 +354,8 @@ class JamRoom {
     this.clientId = opts.clientId || '';
     this.clientSecret = opts.clientSecret || '';
     this.accessCode = opts.accessCode || '';
+    /** ホスト画面・ホストの操作用の合言葉(未設定なら accessCode で操作できる) */
+    this.hostCode = opts.hostCode || '';
     this.fixedRedirectUri = opts.fixedRedirectUri || '';
     this.accountsBase = opts.accountsBase || DEFAULT_ACCOUNTS_BASE;
     this.apiBase = opts.apiBase || DEFAULT_API_BASE;
@@ -586,12 +605,17 @@ class JamRoom {
    */
   async fetchPlaylistPage(token, id, offset, limit = 50) {
     const qs = `limit=${limit}&offset=${offset}`;
-    const attempts = [`/playlists/${id}/items?${qs}`, `/playlists/${id}/tracks?${qs}`, `/playlists/${id}?${qs}`];
+    const attempts = [`/playlists/${id}/items?${qs}`, `/playlists/${id}/tracks?${qs}`];
+    // プレイリスト本体の取得は最初の100曲しか返さず offset も効かないので、1ページ目の予備にだけ使う
+    // (2ページ目以降に使うと、1ページ目の曲がまた返ってきて同じ曲が重複してしまう)
+    if (offset === 0) attempts.push(`/playlists/${id}?${qs}`);
     let lastErr = null;
     for (const pathname of attempts) {
       try {
         const page = await this.apiWith(token, pathname);
-        if (extractPlaylistEntries(page).length > 0 || (page && Array.isArray(page.items) && page.items.length === 0)) {
+        const pager = playlistPager(page);
+        // 2ページ目以降は、追加できない曲(削除済み・ポッドキャスト等)だけのページもそのまま受け入れる
+        if (extractPlaylistEntries(page).length > 0 || (pager && (pager.items.length === 0 || offset > 0))) {
           return page;
         }
         this.log.warn(
@@ -621,13 +645,10 @@ class JamRoom {
     }
     const tracks = [];
     let offset = 0;
-    while (tracks.length < this.maxPlaylistTracks) {
+    for (let pages = 0; tracks.length < this.maxPlaylistTracks && offset != null && pages < 40; pages++) {
       const page = await this.fetchPlaylistPage(this.tokens, id, offset);
-      const got = extractPlaylistEntries(page, offset, id);
-      tracks.push(...got);
-      const items = (page && page.items) || [];
-      if (!page || !page.next || got.length === 0) break;
-      offset += items.length || got.length;
+      tracks.push(...extractPlaylistEntries(page, offset, id));
+      offset = nextPlaylistOffset(page, offset);
     }
     if (!tracks.length) throw new Error('このプレイリストから曲を取得できませんでした');
     if (!tracks.some(isPlayableEntry)) throw new Error('このプレイリストには流せる曲がありません');
@@ -941,7 +962,7 @@ class JamRoom {
         if (e.status === 429) throw e;
       }
     }
-    for (let offset = 0; offset < this.maxPlaylistTracks; ) {
+    for (let offset = 0, pages = 0; offset != null && offset < this.maxPlaylistTracks && pages < 40; pages++) {
       const page = await this.fetchPlaylistPage(this.tokens, id, offset);
       const entries = extractPlaylistEntries(page, offset, id);
       const hit = find(entries);
@@ -952,9 +973,7 @@ class JamRoom {
         if (fb) for (const t of fb.tracks) if (sameUri(t.uri, track.uri) && t.contextUri === track.contextUri) t.pos = hit.pos;
         return hit.pos;
       }
-      const items = (page && page.items) || [];
-      if (!page || !page.next || !entries.length) break;
-      offset += items.length || entries.length;
+      offset = nextPlaylistOffset(page, offset);
     }
     throw notFound();
   }
@@ -1252,10 +1271,41 @@ class JamRoom {
   // 戻り値: { status, json } | { status, html } | { status, redirect }
   // -------------------------------------------------------------------------
 
-  /** 合言葉の確認。未設定なら誰でも使える(PC版で同じWi-Fi内だけで使う場合など) */
-  checkAccess(code) {
-    if (!this.accessCode) return true;
-    return safeEqual(code, this.accessCode);
+  /**
+   * 合言葉の確認。'host'(ホスト用の合言葉) / 'guest'(みんな用の合言葉) / null(どちらでもない)。
+   * - ホスト用の合言葉はみんな用の代わりにも使える
+   * - ホスト用の合言葉が未設定なら、みんな用の合言葉でホストの操作もできる(以前と同じ動き)
+   * - みんな用が未設定なら誰でも使える(PC版で同じWi-Fi内だけで使う場合など)
+   */
+  accessLevel(code, hostCode) {
+    const isHostCode = (c) => !!this.hostCode && !!c && safeEqual(c, this.hostCode);
+    if (isHostCode(hostCode) || isHostCode(code)) return 'host';
+    const guestOk = !this.accessCode || safeEqual(code, this.accessCode) || safeEqual(hostCode, this.accessCode);
+    if (!guestOk) return null;
+    return this.hostCode ? 'guest' : 'host';
+  }
+
+  checkAccess(code, hostCode) {
+    return this.accessLevel(code, hostCode) !== null;
+  }
+
+  /** ホスト用の合言葉が必要な操作か */
+  isHostOnly(path, query) {
+    return (
+      path.startsWith('/api/host/') ||
+      path === '/api/playlist' ||
+      path === '/api/skip' ||
+      path === '/api/debug/playlist' ||
+      (path === '/login' && query.role !== 'guest')
+    );
+  }
+
+  /**
+   * 友だちのメールアドレスを見てよいか。ホスト用の合言葉が設定されていればそれで判断し、
+   * 未設定(みんな用の合言葉でホスト画面が開ける)なら、ホストとしてログインした端末だけにする
+   */
+  canSeePrivate(level, cid) {
+    return (!!this.hostCode && level === 'host') || this.isHostDevice(cid);
   }
 
   redirectUriFor(origin) {
@@ -1270,9 +1320,16 @@ class JamRoom {
     // Spotifyから戻ってくるURLは合言葉を付けられないので、OAuthのstateで本人確認する
     if (path === '/callback') return this.handleCallback(query);
 
-    if (!this.checkAccess(req.code)) {
+    const level = this.accessLevel(req.code, req.hostCode);
+    if (!level) {
       if (path === '/login') return htmlPage(401, '合言葉が違います。トップページで合言葉を入れ直してください。');
       return json({ error: '合言葉が違います', needCode: true }, 401);
+    }
+    if (level !== 'host' && this.isHostOnly(path, query)) {
+      if (path === '/login') {
+        return htmlPage(403, 'ホスト用の合言葉が必要です。ホスト画面で合言葉を入れてから、もう一度押してください。');
+      }
+      return json({ error: 'ホスト用の合言葉が必要です', needHostCode: true }, 403);
     }
 
     // 「今アプリを開いている人」の把握(端末の印だけ記録する)
@@ -1298,8 +1355,9 @@ class JamRoom {
       if (m && method === 'POST') return this.moveRequest(decodeURIComponent(m[1]), body);
       if (path === '/api/host/playlists' && method === 'GET') return await this.hostPlaylists(query);
       if (path === '/api/host/disconnect' && method === 'POST') return this.hostDisconnect();
-      if (path === '/api/host/members' && method === 'GET') return this.hostMembers(query);
-      if (path === '/api/host/register-done' && method === 'POST') return this.registerDone(body);
+      if (path === '/api/host/members' && method === 'GET') return await this.hostMembers(query, level);
+      if (path === '/api/host/register-done' && method === 'POST') return this.registerDone(body, level);
+      if (path === '/api/host/kick' && method === 'POST') return this.hostKick(body, level);
       if (path === '/api/register-request' && method === 'POST') return this.registerRequest(body);
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
@@ -1481,10 +1539,10 @@ class JamRoom {
   }
 
   /** ホスト画面の参加者一覧。メールアドレスはホストの端末にだけ返す */
-  async hostMembers(query) {
+  async hostMembers(query, level = 'host') {
     if (this.tokens && !this.hostProfile) await this.warmUp();
     const viewer = String(query.clientId || '');
-    const isHost = this.isHostDevice(viewer);
+    const isHost = this.canSeePrivate(level, viewer);
     const now = this.now();
     this.pruneRegRequests();
     const rows = new Map();
@@ -1531,7 +1589,7 @@ class JamRoom {
     const requests = Object.entries(this.regRequests)
       .sort((a, b) => a[1].at - b[1].at)
       .map(([key, r]) => ({ key, name: (this.members[key] && this.members[key].name) || r.name || null, at: r.at, email: isHost ? r.email : null }));
-    return json({ members, requests, isHostDevice: isHost, now });
+    return json({ members, requests, isHostDevice: isHost, hostCodeSet: !!this.hostCode, now });
   }
 
   /** 友だちが「Dashboardに登録してほしい」とメールアドレスを送る */
@@ -1552,8 +1610,8 @@ class JamRoom {
   }
 
   /** ホストが「Dashboardに登録した」を押した(または不要になった)お願いを消す */
-  registerDone(body) {
-    if (!this.isHostDevice(String(body.clientId || ''))) {
+  registerDone(body, level = 'host') {
+    if (!this.canSeePrivate(level, String(body.clientId || ''))) {
       return json({ error: 'ホストの端末からだけ操作できます' }, 403);
     }
     const key = String(body.key || '');
@@ -1561,6 +1619,28 @@ class JamRoom {
       delete this.regRequests[key];
       this.persist();
     }
+    return json({ ok: true });
+  }
+
+  /**
+   * ホスト画面から、その人(端末)のSpotify連携を解除する(勝手にログアウトさせる)。
+   * 本人はまた連携し直せる(完全に締め出すには、DashboardのUser Managementから外す)
+   */
+  hostKick(body, level = 'host') {
+    // ホスト用の合言葉が未設定の間は、みんな用の合言葉でホスト画面が開けるので、ホストの端末だけに絞る
+    if (!this.canSeePrivate(level, String(body.clientId || ''))) {
+      return json({ error: 'ホストの端末からだけ操作できます' }, 403);
+    }
+    const key = String(body.key || '');
+    let removed = 0;
+    for (const cid of Object.keys(this.guests)) {
+      if (ownerKey(cid) === key) {
+        delete this.guests[cid];
+        removed++;
+      }
+    }
+    if (!removed) return json({ error: 'この人はSpotifyと連携していません' }, 404);
+    this.persist();
     return json({ ok: true });
   }
 
@@ -1695,7 +1775,8 @@ class JamRoom {
       tracks: extractTracks(r),
       total: r && r.total,
       // limitが自動で下げられてもページ送りがずれないよう、実際の取得件数で進める
-      nextOffset: r && r.next ? offset + items.length : null,
+      nextOffset:
+        items.length && r && (r.next || (typeof r.total === 'number' && offset + items.length < r.total)) ? offset + items.length : null,
     });
   }
 
@@ -1731,7 +1812,7 @@ class JamRoom {
       tracks: extractPlaylistEntries(page, offset, id),
       // ローカルファイルの曲はホストの端末にしか無いので、ホスト本人のプレイリストからだけ追加できる
       localAllowed: this.isHostAccount(g),
-      nextOffset: page && page.next ? offset + ((page.items || []).length || 50) : null,
+      nextOffset: nextPlaylistOffset(page, offset),
     });
   }
 
@@ -1985,4 +2066,5 @@ module.exports = {
   playlistTrackCount,
   parsePlaylistId,
   safeEqual,
+  nextPlaylistOffset,
 };

@@ -27,3 +27,4 @@ POLL_INTERVAL_MS = "3000"
 #   npx wrangler secret put SPOTIFY_CLIENT_ID
 #   npx wrangler secret put SPOTIFY_CLIENT_SECRET
 #   npx wrangler secret put ACCESS_CODE
+#   npx wrangler secret put HOST_CODE   (ホスト画面用の合言葉。みんな用と別にする)

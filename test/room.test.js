@@ -504,6 +504,164 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.ok(!r.snapshot().guests['taro-phone'], '保存にログイン情報が残っている');
   });
 
+  console.log('ホスト用の合言葉');
+
+  await test('ホスト用の合言葉を分けると、みんな用の合言葉ではホストの操作ができない', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA', hostCode: 'HOSTPW' });
+    r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: Date.now() + 3600e3 };
+    const as = (code, hostCode, o) => r.handle(req({ code, hostCode, ...o }));
+    assert.strictEqual((await as('MINNA', '', {})).status, 200, 'みんな用の合言葉で普通の画面が使えない');
+    for (const o of [
+      { path: '/api/host/members' },
+      { path: '/api/host/playlists' },
+      { method: 'POST', path: '/api/host/disconnect' },
+      { method: 'POST', path: '/api/host/kick', body: { key: 'x' } },
+      { method: 'POST', path: '/api/playlist', body: { playlist: 'abc' } },
+      { method: 'POST', path: '/api/skip' },
+      { path: '/api/debug/playlist' },
+    ]) {
+      const res = await as('MINNA', '', o);
+      assert.strictEqual(res.status, 403, o.path);
+      assert.strictEqual(res.json.needHostCode, true, o.path);
+    }
+    assert.ok(r.tokens, 'みんな用の合言葉でホストの連携が解除された');
+    // 間違ったホスト用の合言葉でも同じ
+    assert.strictEqual((await as('MINNA', 'WRONG', { path: '/api/host/members' })).status, 403);
+    // ホストのSpotifyログインもホスト用の合言葉が必要。友だちの連携はみんな用でできる
+    const hostLogin = await as('MINNA', '', { path: '/login', query: { clientId: 'x' } });
+    assert.strictEqual(hostLogin.status, 403);
+    assert.ok(hostLogin.html.includes('ホスト用の合言葉'));
+    assert.strictEqual((await as('MINNA', '', { path: '/login', query: { role: 'guest', clientId: 'x' } })).status, 302);
+    // ホスト用の合言葉があれば使える。みんな用の画面にもそのまま使える
+    assert.strictEqual((await as('MINNA', 'HOSTPW', { path: '/api/host/members' })).status, 200);
+    assert.strictEqual((await as('', 'HOSTPW', { path: '/api/host/members' })).status, 200);
+    assert.strictEqual((await as('HOSTPW', '', { path: '/api/state' })).status, 200);
+    assert.strictEqual((await as('MINNA', 'HOSTPW', { path: '/login', query: { clientId: 'x' } })).status, 302);
+    // どちらも違えば入れない
+    assert.strictEqual((await as('WRONG', 'WRONG', {})).status, 401);
+    assert.strictEqual((await as('', '', {})).status, 401);
+  });
+
+  await test('ホスト用の合言葉が未設定なら、今まで通りみんな用の合言葉でホスト画面が開ける', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA' });
+    const res = await r.handle(req({ code: 'MINNA', path: '/api/host/members', query: { clientId: 'x' } }));
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.json.hostCodeSet, false, '未設定の注意が出ない');
+    assert.strictEqual(res.json.isHostDevice, false, 'ホストの端末でないのにメールアドレスが見える');
+    assert.strictEqual((await r.handle(req({ code: '', hostCode: '', path: '/api/state' }))).status, 401, '空の合言葉で入れた');
+    assert.strictEqual(r.accessLevel('', ''), null);
+  });
+
+  await test('ホスト用の合言葉が設定されていれば、それでメールアドレスが見え「登録した」も押せる', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA', hostCode: 'HOSTPW' });
+    await r.handle(req({ code: 'MINNA', method: 'POST', path: '/api/register-request', body: { clientId: 'taro-phone', email: 'taro@example.com' } }));
+    const res = await r.handle(req({ hostCode: 'HOSTPW', path: '/api/host/members', query: { clientId: 'some-phone' } }));
+    assert.strictEqual(res.json.hostCodeSet, true);
+    assert.strictEqual(res.json.isHostDevice, true);
+    assert.strictEqual(res.json.requests[0].email, 'taro@example.com');
+    const done = await r.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/register-done', body: { clientId: 'some-phone', key: ownerKey('taro-phone') } }));
+    assert.strictEqual(done.status, 200);
+  });
+
+  console.log('ホスト画面からのログアウト');
+
+  await test('ホスト画面から、その人のSpotify連携だけを解除できる(リクエストした曲は残る)', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), accessCode: 'MINNA', hostCode: 'HOSTPW' });
+    const guestLogin = async (code, cid) => {
+      const login = await r.handle(req({ code: 'MINNA', path: '/login', query: { role: 'guest', clientId: cid } }));
+      const state = new URL(login.redirect).searchParams.get('state');
+      return r.handle(req({ path: '/callback', query: { code, state } }));
+    };
+    await guestLogin('TARO', 'taro-phone');
+    await guestLogin('EVIL', 'evil-phone');
+    await r.handle(req({ code: 'MINNA', method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A', name: 'A', user: 'たろう', clientId: 'taro-phone' } }));
+    const members = (await r.handle(req({ hostCode: 'HOSTPW', path: '/api/host/members', query: { clientId: 'host-phone' } }))).json.members;
+    const taro = members.find((m) => m.spotify === 'Taro');
+    assert.ok(taro, JSON.stringify(members));
+
+    // みんな用の合言葉では解除できない
+    let res = await r.handle(req({ code: 'MINNA', method: 'POST', path: '/api/host/kick', body: { clientId: 'evil-phone', key: taro.key } }));
+    assert.strictEqual(res.status, 403);
+    assert.ok(r.guests['taro-phone']);
+
+    res = await r.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/kick', body: { clientId: 'host-phone', key: taro.key } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.ok(!r.guests['taro-phone'], 'たろうの連携が残っている');
+    assert.ok(!r.snapshot().guests['taro-phone'], '保存にログイン情報が残っている');
+    assert.ok(r.guests['evil-phone'], '他の人の連携まで消えた');
+    assert.strictEqual((await r.handle(req({ code: 'MINNA', path: '/api/me', query: { clientId: 'taro-phone' } }))).json.connected, false);
+    assert.strictEqual(r.pending.length, 1, 'リクエストした曲まで消えた');
+    const after = (await r.handle(req({ hostCode: 'HOSTPW', path: '/api/host/members', query: { clientId: 'host-phone' } }))).json.members;
+    assert.ok(!after.find((m) => m.key === taro.key).spotify, '一覧で連携中のまま');
+    // もう連携していない人
+    res = await r.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/kick', body: { clientId: 'host-phone', key: taro.key } }));
+    assert.strictEqual(res.status, 404);
+    // 本人はまた連携し直せる
+    await guestLogin('TARO', 'taro-phone');
+    assert.ok(r.guests['taro-phone']);
+  });
+
+  await test('ホスト用の合言葉が未設定の間は、ホストとしてログインした端末からだけ解除できる', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    await loginAs(r, 'HOSTCODE', { clientId: 'host-phone' });
+    await loginAs(r, 'TARO', { role: 'guest', clientId: 'taro-phone' });
+    const key = ownerKey('taro-phone');
+    let res = await r.handle(req({ method: 'POST', path: '/api/host/kick', body: { clientId: 'hana-phone', key } }));
+    assert.strictEqual(res.status, 403);
+    assert.ok(r.guests['taro-phone']);
+    res = await r.handle(req({ method: 'POST', path: '/api/host/kick', body: { clientId: 'host-phone', key } }));
+    assert.strictEqual(res.status, 200);
+    assert.ok(!r.guests['taro-phone']);
+  });
+
+  console.log('長いプレイリスト');
+
+  const plItems = (from, n) => Array.from({ length: n }, (_, i) => ({ track: { id: 'T' + (from + i), uri: 'spotify:track:T' + (from + i), name: 'S' + (from + i), artists: [{ name: 'a' }], duration_ms: 1000 } }));
+
+  await test('友だちのプレイリスト: 入れ子の形で返ってきても次のページ位置が分かる', async () => {
+    const { r, calls } = libRoom((c) => {
+      if (c.startsWith('GET /playlists/P1/items')) return ok({ items: { items: plItems(50, 50), next: 'x', offset: 50, total: 230 } });
+      return err(404, 'Not found');
+    });
+    r.guests.g1 = guestTok('playlist-read-private');
+    const res = await r.handle(req({ path: '/api/my/playlist-tracks', query: { clientId: 'g1', id: 'P1', offset: '50' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.strictEqual(res.json.tracks.length, 50);
+    assert.strictEqual(res.json.tracks[0].uri, 'spotify:track:T50');
+    assert.strictEqual(res.json.nextOffset, 100);
+    assert.ok(calls[0].includes('offset=50'), calls[0]);
+  });
+
+  await test('途中に追加できない曲だけのページがあっても、そこで止まらず次へ進む', async () => {
+    const { r, calls } = libRoom((c) => {
+      if (c.startsWith('GET /playlists/P1/items')) return ok({ items: [{ track: null }, { track: null }], next: 'x', offset: 100, total: 230 });
+      if (c.startsWith('GET /playlists/P1?')) return ok({ tracks: { items: plItems(0, 100), next: 'x', offset: 0, total: 230 } });
+      return err(404, 'Not found');
+    });
+    r.guests.g1 = guestTok('playlist-read-private');
+    const res = await r.handle(req({ path: '/api/my/playlist-tracks', query: { clientId: 'g1', id: 'P1', offset: '100' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.strictEqual(res.json.tracks.length, 0);
+    assert.strictEqual(res.json.nextOffset, 102);
+    assert.ok(!calls.some((c) => c.startsWith('GET /playlists/P1?')), '2ページ目以降に、1ページ目の曲が返る取り方をした: ' + calls.join(' | '));
+  });
+
+  await test('ホストの予備プレイリストも、次のページの印が無くても全体の件数まで全部読む', async () => {
+    const { r } = libRoom((c) => {
+      const m = c.match(/^GET \/playlists\/P1\/items\?limit=(\d+)&offset=(\d+)/);
+      if (m) {
+        const off = Number(m[2]);
+        return ok({ items: { items: plItems(off, Math.min(50, 230 - off)), offset: off, total: 230 } });
+      }
+      return err(404, 'Not found');
+    });
+    r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: Date.now() + 3600e3 };
+    await r.loadPlaylist('P1', { name: 'PL', image: null });
+    assert.strictEqual(r.fallback.tracks.length, 230);
+    assert.strictEqual(new Set(r.fallback.tracks.map((t) => t.uri)).size, 230, '同じ曲が重複している');
+    assert.strictEqual(r.fallback.tracks[229].uri, 'spotify:track:T229');
+  });
+
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);
 })();
