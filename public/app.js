@@ -65,6 +65,17 @@ function withCode(url) {
   return url + (url.includes('?') ? '&' : '?') + params.join('&');
 }
 
+// ログインのリンクは、押した瞬間の合言葉で作り直す
+// (画面を描いた後にホスト用の合言葉を入れた場合、古いリンクのままだと「合言葉が必要」で止まってしまう)
+document.addEventListener(
+  'click',
+  (e) => {
+    const a = e.target.closest('a[data-with-code]');
+    if (a) a.href = withCode(a.dataset.withCode);
+  },
+  true
+);
+
 let hostCodeWaiters = [];
 function showHostCodeModal(wrong) {
   $('host-code-modal').classList.remove('hidden');
@@ -130,7 +141,8 @@ $('code-input').addEventListener('keydown', (e) => {
 async function jsonFetch(url, opts = {}) {
   const headers = { ...(opts.headers || {}), 'x-access-code': accessCode };
   if (hostCode) headers['x-host-code'] = hostCode;
-  const res = await fetch(url, { ...opts, headers });
+  const { _busyTries, ...fetchOpts } = opts;
+  const res = await fetch(url, { ...fetchOpts, headers });
   const json = await res.json().catch(() => ({}));
   if (res.status === 401 && json.needCode) {
     // 合言葉が未入力・間違い → 入力してもらってからやり直す
@@ -141,6 +153,12 @@ async function jsonFetch(url, opts = {}) {
     // ホスト用の合言葉が未入力・間違い → 入力してもらってからやり直す(やめたらエラー)
     await showHostCodeModal(!!hostCode);
     return jsonFetch(url, opts);
+  }
+  // Spotifyへのアクセスが混み合っている(アプリ側の安全装置) → 少し待って自動でやり直す
+  const tries = opts._busyTries || 0;
+  if (res.status === 503 && json.busy && tries < 4 && (json.retryMs || 0) <= 10000) {
+    await new Promise((r) => setTimeout(r, Math.min(Math.max(json.retryMs || 1000, 800), 10000)));
+    return jsonFetch(url, { ...opts, _busyTries: tries + 1 });
   }
   // ホスト画面で参加者一覧から消された → 名前を入れ直してもらう
   if (json && json.removed === true) handleRemoved();
@@ -461,6 +479,25 @@ function reconnectIfStale(maxSilenceMs) {
   if (pollTimer || connecting || document.visibilityState !== 'visible') return;
   if (Date.now() - lastMessageAt > maxSilenceMs) connect();
 }
+// 別のアプリに切り替えて1分たったら、ライブ配信を切る(戻ってきたらつなぎ直す)。
+// 開きっぱなしの画面があると「使っている人がいる」とみなして、Spotifyの確認を続けてしまうため
+let hiddenTimer = null;
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(hiddenTimer);
+  if (document.visibilityState !== 'hidden') return;
+  hiddenTimer = setTimeout(() => {
+    if (document.visibilityState !== 'hidden') return;
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    lastMessageAt = 0;
+  }, 60000);
+});
 document.addEventListener('visibilitychange', () => reconnectIfStale(5000));
 window.addEventListener('pageshow', () => reconnectIfStale(5000));
 setInterval(() => reconnectIfStale(45000), 10000);
@@ -718,7 +755,7 @@ function renderState() {
       <button id="host-disconnect" class="btn btn-wide" style="margin-top:8px">🔌 ホストの連携を解除する</button>
       <div class="muted" style="margin-top:6px;font-size:0.75rem">解除すると、このアプリはSpotifyを操作しなくなり、Spotifyアプリで自由に曲順を変えられます。リクエストは残り、もう一度ログインすると続きから再開します。</div>`;
   } else {
-    authHtml = `<a class="btn btn-primary" href="${esc(withCode('/login?clientId=' + clientId))}">Spotifyでログイン（ホストのみ）</a>
+    authHtml = `<a class="btn btn-primary" data-with-code="${esc('/login?clientId=' + clientId)}" href="${esc(withCode('/login?clientId=' + clientId))}">Spotifyでログイン（ホストのみ）</a>
       <div class="muted" style="margin-top:8px">${
         location.protocol === 'https:'
           ? '※ 音楽を流すSpotifyアカウントの持ち主（ホスト）だけが押してください'
@@ -906,11 +943,15 @@ document.querySelectorAll('.tab').forEach((tab) => {
 // ---------------------------------------------------------------------------
 
 let searchTimer = null;
+/** この端末で検索した結果(同じ言葉ならサーバーにも聞かない) */
+const searchCache = new Map();
+// 打ち終わって少し(0.5秒)たってから検索する。1文字ごとに検索すると、Spotifyへのアクセスがすぐ増えるため
 $('search-input').addEventListener('input', () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(doSearch, 350);
+  searchTimer = setTimeout(doSearch, 500);
 });
 
+let searchSeq = 0;
 async function doSearch() {
   const q = $('search-input').value.trim();
   const box = $('search-results');
@@ -918,10 +959,18 @@ async function doSearch() {
     box.innerHTML = '';
     return;
   }
+  const seq = ++searchSeq;
   try {
-    const json = await jsonFetch('/api/search?q=' + encodeURIComponent(q));
-    renderAddList(box, json.tracks);
+    let tracks = searchCache.get(q);
+    if (!tracks) {
+      tracks = (await jsonFetch('/api/search?q=' + encodeURIComponent(q))).tracks;
+      searchCache.set(q, tracks);
+      if (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value);
+    }
+    if (seq !== searchSeq) return; // もっと新しい検索が始まっている
+    renderAddList(box, tracks);
   } catch (e) {
+    if (seq !== searchSeq) return;
     box.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
   }
 }
@@ -1371,7 +1420,7 @@ function regRequestsHtml(r) {
         <li>下の「登録した」を押す。友だちには「Spotifyと連携する」をもう一度押してもらう</li>
       </ol>`
     : `<p class="muted small-note">メールアドレスは、ホストとしてログインした端末でだけ見られます。</p>
-      <a class="btn btn-small" href="${esc(withCode('/login?verify=1&clientId=' + clientId))}">この端末でホストとして確認する</a>
+      <a class="btn btn-small" data-with-code="${esc('/login?verify=1&clientId=' + clientId)}" href="${esc(withCode('/login?verify=1&clientId=' + clientId))}">この端末でホストとして確認する</a>
       <p class="muted small-note">（今音楽を流しているホストのSpotifyアカウントでログインしたときだけ、見られるようになります）</p>`;
   return `<div class="reg-box">
       <h3>📩 Spotifyへの登録のお願い（${r.requests.length}人）</h3>

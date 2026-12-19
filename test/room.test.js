@@ -845,6 +845,410 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(r.fallback.tracks[229].uri, 'spotify:track:T229');
   });
 
+  console.log('友だちが大勢で同時に使ったとき(Spotifyへのアクセス量)');
+
+  /**
+   * 時計つきの偽Spotify。検索・お気に入り・プレイリスト・再生状態・キューに答える。
+   * 曲は3分ごとに進み、キューに入っている曲があればそれが次に流れる
+   */
+  const partyRoom = (opts = {}) => {
+    let clock = Date.UTC(2026, 11, 19, 11, 0, 0);
+    const calls = [];
+    const DUR = 180000;
+    const queue = [];
+    let cur = { uri: 'spotify:track:F0000000000000000', start: clock };
+    let n = 0;
+    const tr = (uri, name = uri.slice(-6)) => ({ id: uri.split(':')[2], uri, name, artists: [{ name: 'a' }], duration_ms: DUR, album: { images: [] } });
+    const page = (prefix, count) => ({ items: Array.from({ length: count }, (_, i) => ({ track: tr(`spotify:track:${prefix}${String(i).padStart(16 - prefix.length, '0')}`) })), next: null, total: count });
+    const r = newRoom({
+      now: () => clock,
+      fetch: async (url, o = {}) => {
+        const u = new URL(url);
+        const method = o.method || 'GET';
+        const p = u.pathname.replace(/^\/v1/, '');
+        calls.push({ at: clock, call: `${method} ${p}` });
+        const custom = opts.respond && opts.respond(method, p, u);
+        if (custom) return custom;
+        // frozen: 一時停止中(曲が進まない)
+        if (opts.frozen && opts.frozen()) cur.start = clock - Math.min(clock - cur.start, 5000);
+        while (clock - cur.start >= DUR) {
+          const next = queue.shift() || `spotify:track:F${String(++n).padStart(15, '0')}`;
+          cur = { uri: next, start: cur.start + DUR };
+        }
+        if (p === '/me') return ok({ id: 'host-id', display_name: 'host' });
+        if (p === '/search') {
+          const q = u.searchParams.get('q');
+          return ok({ tracks: { items: [tr(`spotify:track:S${String(Math.abs([...q].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % 1e9).padStart(15, '0')}`, q)] } });
+        }
+        if (p === '/me/player') {
+          return ok({ is_playing: true, progress_ms: clock - cur.start, repeat_state: 'off', item: tr(cur.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
+        }
+        if (p === '/me/player/queue' && method === 'GET') return ok({ queue: queue.map((x) => tr(x)) });
+        if (p === '/me/player/queue' && method === 'POST') {
+          queue.push(u.searchParams.get('uri'));
+          return ok();
+        }
+        if (p === '/me/player/play' && method === 'PUT') {
+          const body = JSON.parse(o.body || '{}');
+          if (body.uris && body.uris[0]) cur = { uri: body.uris[0], start: clock };
+          return ok();
+        }
+        if (p === '/me/player/next' && method === 'POST') {
+          cur = { uri: queue.shift() || `spotify:track:F${String(++n).padStart(15, '0')}`, start: clock };
+          return ok();
+        }
+        if (p === '/me/tracks' && method === 'GET') return ok(page('L', 50));
+        if (p === '/me/playlists') return ok({ items: [{ id: 'PL00000000000000000001', name: 'mix', images: [], tracks: { total: 120 } }], next: null, total: 1 });
+        if (p.startsWith('/playlists/')) return ok({ ...page('P' + u.searchParams.get('offset'), 50), total: 120, offset: Number(u.searchParams.get('offset') || 0) });
+        if (p === '/me/library/contains') return ok(u.searchParams.get('uris').split(',').map(() => false));
+        if (p === '/me/library' && method === 'PUT') return ok();
+        return err(404, 'not found ' + p);
+      },
+    });
+    r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3 };
+    const guest = (i) => ({ access_token: 'g' + i, refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3, name: 'g' + i, id: 'u' + i, scope: 'user-library-read user-library-modify playlist-read-private' });
+    return { r, calls, tick: (ms) => (clock += ms), now: () => clock, guest, queue };
+  };
+  const spotifyCalls = (calls, re) => calls.filter((c) => re.test(c.call)).length;
+
+  await test('検索などの閲覧は30秒に25回まで。超えたら「混み合っています」と返し、再生の見張りは止めない', async () => {
+    const { r, calls, tick } = partyRoom();
+    const results = [];
+    for (let i = 0; i < 30; i++) results.push(await r.handle(req({ path: '/api/search', query: { q: 'song' + i } })));
+    assert.strictEqual(results.filter((x) => x.status === 200).length, 25);
+    const busy = results.filter((x) => x.status === 503);
+    assert.strictEqual(busy.length, 5);
+    assert.ok(busy.every((x) => x.json.busy === true && x.json.retryMs > 0 && x.json.retryMs <= 30000), JSON.stringify(busy[0].json));
+    assert.ok(/混み合っています/.test(busy[0].json.error), busy[0].json.error);
+    assert.strictEqual(spotifyCalls(calls, /\/search/), 25, '断ったのにSpotifyを呼んだ');
+    // 再生の確認と次の曲の投入は、閲覧が上限でも行う
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A000000000000000', name: 'A', user: 'たろう', clientId: 'taro-phone' } }));
+    await r.pollTick();
+    assert.strictEqual(r.pollErr, null, String(r.pollErr));
+    assert.ok(spotifyCalls(calls, /GET \/me\/player$/) >= 1);
+    assert.ok(spotifyCalls(calls, /POST \/me\/player\/queue/) === 1, calls.map((c) => c.call).join(' | '));
+    // 30秒たてば、また検索できる
+    tick(30000);
+    assert.strictEqual((await r.handle(req({ path: '/api/search', query: { q: 'again' } }))).status, 200);
+  });
+
+  await test('同じ言葉の検索は、全角・大文字・空白が違っても、しばらくSpotifyに聞き直さない', async () => {
+    const { r, calls, tick } = partyRoom();
+    for (const q of ['YOASOBI', 'yoasobi', 'ＹＯＡＳＯＢＩ', '  yoasobi ', 'Yoasobi']) {
+      const res = await r.handle(req({ path: '/api/search', query: { q } }));
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.json.tracks.length, 1);
+    }
+    assert.strictEqual(spotifyCalls(calls, /\/search/), 1, calls.map((c) => c.call).join(' | '));
+    await r.handle(req({ path: '/api/search', query: { q: 'ado  show' } }));
+    await r.handle(req({ path: '/api/search', query: { q: 'ado show' } }));
+    assert.strictEqual(spotifyCalls(calls, /\/search/), 2);
+    tick(31 * 60 * 1000);
+    await r.handle(req({ path: '/api/search', query: { q: 'yoasobi' } }));
+    assert.strictEqual(spotifyCalls(calls, /\/search/), 3, '古い検索結果を使い続けている');
+    // 長すぎる言葉は100文字で切る
+    await r.handle(req({ path: '/api/search', query: { q: 'x'.repeat(500) } }));
+    assert.ok(calls[calls.length - 1].call.startsWith('GET /search'));
+  });
+
+  await test('1時間の閲覧が600回を超えたら、閲覧だけしばらく休む(リクエストの追加と再生は続く)', async () => {
+    const { r, calls, tick } = partyRoom();
+    for (let i = 0; i < 600; i++) {
+      const res = await r.handle(req({ path: '/api/search', query: { q: 'w' + i } }));
+      assert.strictEqual(res.status, 200, `${i}回目: ${JSON.stringify(res.json)}`);
+      tick(1300);
+    }
+    const res = await r.handle(req({ path: '/api/search', query: { q: 'over' } }));
+    assert.strictEqual(res.status, 503);
+    assert.ok(/休みます/.test(res.json.error) && res.json.retryMs > 60 * 1000, JSON.stringify(res.json));
+    assert.strictEqual(spotifyCalls(calls, /\/search/), 600);
+    const add = await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:B000000000000000', name: 'B', user: 'はな', clientId: 'hana-phone' } }));
+    assert.strictEqual(add.status, 200, JSON.stringify(add.json));
+    await r.pollTick();
+    assert.strictEqual(r.pollErr, null, String(r.pollErr));
+    assert.strictEqual(r.queuedTrack && r.queuedTrack.uri, 'spotify:track:B000000000000000');
+    tick(res.json.retryMs);
+    assert.strictEqual((await r.handle(req({ path: '/api/search', query: { q: 'later' } }))).status, 200);
+  });
+
+  await test('リピートがオンに戻され続けても、オフにする操作は1分に1回まで', async () => {
+    let repeatPuts = 0;
+    const { r, tick } = partyRoom({
+      respond: (method, p) => {
+        if (p === '/me/player/repeat') {
+          repeatPuts++;
+          return ok();
+        }
+        if (p === '/me/player') return ok({ is_playing: true, progress_ms: 1000, repeat_state: 'context', item: { id: 'R0000000000000000', uri: 'spotify:track:R0000000000000000', name: 'R', artists: [], duration_ms: 600000 }, device: { id: 'd' } });
+        return null;
+      },
+    });
+    for (let i = 0; i < 8; i++) {
+      await r.pollTick();
+      tick(10000);
+    }
+    assert.strictEqual(repeatPuts, 2, `70秒の間に${repeatPuts}回オフにした`);
+  });
+
+  await test('次の曲を入れられない状態(端末が見つからない等)が続いても、確認のたびに呼ばず間をあける。直ったらすぐ入る', async () => {
+    let broken = true;
+    const { r, calls, tick } = partyRoom({
+      respond: (method, p) => (broken && ((p === '/me/player/queue' && method === 'POST') || p === '/me/player/play') ? err(404, 'Player command failed: No active device found') : null),
+    });
+    await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:C000000000000000', name: 'C', user: 'たろう', clientId: 'taro-phone' } }));
+    for (let t = 0; t < 300000; t += 10000) {
+      await r.pollTick();
+      tick(10000);
+    }
+    const posts = spotifyCalls(calls, /POST \/me\/player\/queue/);
+    assert.ok(posts <= 8, `5分で${posts}回も投入を試みた(以前は30回)`);
+    assert.ok(r.pending.some((x) => x.uri === 'spotify:track:C000000000000000'), 'リクエストが消えた');
+    broken = false;
+    for (let t = 0; t < 130000 && !r.queuedTrack; t += 10000) {
+      await r.pollTick();
+      tick(10000);
+    }
+    const played = r.history.some((h) => h.uri === 'spotify:track:C000000000000000');
+    assert.ok(played || (r.queuedTrack && r.queuedTrack.uri === 'spotify:track:C000000000000000'), '直っても投入されない: ' + JSON.stringify({ q: r.queuedTrack, p: r.pending.length, err: r.pollErr, retry: r.enqueueRetryAt - Date.UTC(2026, 11, 19, 11), last: calls.slice(-6).map((c) => c.call) }));
+  });
+
+  await test('再生の確認の間隔: 見ている人がいれば10秒・いなければ30秒。曲の終わりの直後には必ず確かめる', async () => {
+    const { r, now } = partyRoom();
+    const play = (progressMs) => (r.playback = { active: true, isPlaying: true, track: { durationMs: 200000 }, progressMs, fetchedAt: now() });
+    r.queuedTrack = { id: 'q', source: 'request', uri: 'spotify:track:Q' };
+    play(0);
+    assert.strictEqual(r.nextPollDelay(10000, true), 10000);
+    assert.strictEqual(r.nextPollDelay(10000, false), 30000);
+    play(195000); // 残り5秒 → 終わって1.5秒後
+    assert.strictEqual(r.nextPollDelay(10000, true), 6500);
+    play(180000); // 残り20秒、見ている人なし → 21.5秒後
+    assert.strictEqual(r.nextPollDelay(10000, false), 21500);
+    r.queuedTrack = { id: 'q', source: 'playlist', uri: 'spotify:local:a:b:c:200', local: true };
+    play(180000); // 次がローカルファイル → 残り8秒ごろに確かめる
+    assert.strictEqual(r.nextPollDelay(10000, false), 12000);
+    play(195000);
+    assert.strictEqual(r.nextPollDelay(10000, true), 300);
+    // 次の曲がまだSpotifyに入っていないのにリクエストがある → 見ている人がいなくても10秒
+    r.queuedTrack = null;
+    r.pending.push({ id: 'p', uri: 'spotify:track:P', name: 'P', owner: ownerKey('x') });
+    play(0);
+    assert.strictEqual(r.nextPollDelay(10000, false), 10000);
+    assert.strictEqual(r.hasWork, true);
+    r.pending = [];
+    assert.strictEqual(r.hasWork, false);
+    r.playback = { active: false };
+    assert.strictEqual(r.nextPollDelay(10000, false), 30000);
+  });
+
+  await test('Spotifyに止められたとき、原因を後から確かめられるように記録する(再起動しても残る)', async () => {
+    const { r } = partyRoom({ respond: (method, p) => (p === '/search' ? tooMany(3600, '{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}') : null) });
+    await r.handle(req({ path: '/api/search', query: { q: 'a' } }));
+    assert.ok(r.lastRateLimit, '記録が無い');
+    assert.strictEqual(r.lastRateLimit.retryAfter, '3600');
+    assert.strictEqual(r.lastRateLimit.quota, true);
+    assert.strictEqual(r.lastRateLimit.endpoint, '/search');
+    assert.ok(r.callStats.browse >= 1);
+    const b = newRoom();
+    b.restore(JSON.parse(JSON.stringify(r.snapshot())));
+    assert.deepStrictEqual(b.lastRateLimit, r.lastRateLimit);
+    assert.deepStrictEqual(b.callStats, r.callStats);
+  });
+
+  console.log('しばらく確認できなかった後(誰も使っていない間の休止・Spotifyの制限・再起動)');
+
+  const addReq = (r, id, who = 'たろう') =>
+    r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: `spotify:track:${id}`, name: id, user: who, clientId: who + '-phone' } }));
+  const playPuts = (calls) => spotifyCalls(calls, /PUT \/me\/player\/play/);
+
+  await test('25分あいだが空いても、流れている曲を途中で切らず、流れ終わったリクエストを二度流さない', async () => {
+    const { r, calls, tick } = partyRoom();
+    await r.pollTick();
+    await addReq(r, 'R1000000000000000');
+    await r.pollTick();
+    assert.strictEqual(r.queuedTrack && r.queuedTrack.uri, 'spotify:track:R1000000000000000');
+    tick(25 * 60 * 1000); // この間にSpotify側ではR1が流れ終わり、別の曲が流れている
+    await r.pollTick();
+    assert.strictEqual(playPuts(calls), 0, '流れている曲を切って、古い曲を流し直した');
+    assert.strictEqual(r.queuedTrack, null);
+    assert.strictEqual(r.pending.length, 0, '流れ終わったリクエストが残っている');
+    assert.ok(r.history.some((h) => h.uri === 'spotify:track:R1000000000000000'));
+    // その後のリクエストは普通に入る
+    await addReq(r, 'R2000000000000000', 'はな');
+    await r.pollTick();
+    assert.strictEqual(r.queuedTrack && r.queuedTrack.uri, 'spotify:track:R2000000000000000');
+    assert.strictEqual(playPuts(calls), 0);
+  });
+
+  await test('空いた間に、入れておいた曲が流れ始めていたら「流れた」と記録する(途中から流し直さない)', async () => {
+    const { r, calls, tick } = partyRoom();
+    await r.pollTick();
+    await addReq(r, 'R1000000000000000');
+    await r.pollTick();
+    tick(3 * 60 * 1000 + 60 * 1000); // 今の曲が終わってR1が1分ほど流れている
+    await r.pollTick();
+    assert.strictEqual(playPuts(calls), 0);
+    assert.strictEqual(r.history[0] && r.history[0].uri, 'spotify:track:R1000000000000000');
+    assert.strictEqual(r.playback.addedBy, 'たろう', '誰のリクエストか表示されない');
+  });
+
+  await test('空いた間も同じ曲のまま(一時停止など)なら、入れておいた曲はそのまま待たせる', async () => {
+    let paused = false;
+    const { r, calls, tick, queue } = partyRoom({
+      frozen: () => paused,
+      respond: (method, p) =>
+        paused && p === '/me/player' && method === 'GET'
+          ? ok({ is_playing: false, progress_ms: 5000, repeat_state: 'off', item: { id: 'F0000000000000000', uri: 'spotify:track:F0000000000000000', name: 'F0', artists: [], duration_ms: 180000 }, device: { id: 'd' } })
+          : null,
+    });
+    await r.pollTick();
+    await addReq(r, 'R1000000000000000');
+    await r.pollTick();
+    paused = true;
+    tick(10 * 60 * 1000);
+    await r.pollTick();
+    assert.strictEqual(r.queuedTrack && r.queuedTrack.uri, 'spotify:track:R1000000000000000', '待っている曲を流れたことにした');
+    assert.strictEqual(r.pending.length, 1);
+    assert.strictEqual(spotifyCalls(calls, /POST \/me\/player\/queue/), 1, '二重に入れた');
+    // Spotifyの「次に再生」から消えていたら(端末の切り替え等)、入れ直す
+    queue.length = 0;
+    tick(10 * 60 * 1000);
+    await r.pollTick();
+    assert.strictEqual(spotifyCalls(calls, /POST \/me\/player\/queue/), 2, '消えた曲を入れ直していない');
+    assert.strictEqual(r.queuedTrack && r.queuedTrack.uri, 'spotify:track:R1000000000000000');
+    assert.strictEqual(playPuts(calls), 0);
+  });
+
+  await test('短い曲(1分)が続いた場合も、確認の間隔の間に流れ終わった曲を流し直さない', async () => {
+    const { r, now } = partyRoom();
+    r.playback = { active: true, isPlaying: true, track: { durationMs: 60000 }, progressMs: 50000, fetchedAt: now() };
+    r.queuedTrack = { id: 'q', source: 'request', uri: 'spotify:track:Q', durationMs: 60000 };
+    assert.strictEqual(r.queuedMayHaveFinished(), false);
+    const later = partyRoom();
+    later.r.playback = r.playback;
+    later.r.queuedTrack = r.queuedTrack;
+    later.tick(10000 + 60000 + 1000); // 今の曲(残り10秒)+次の曲(60秒)が終わるだけの時間がたった
+    assert.strictEqual(later.r.queuedMayHaveFinished(), true);
+    r.playback = { active: false };
+    assert.strictEqual(r.queuedMayHaveFinished(), false, '止まっているときは判断しない');
+  });
+
+  await test('再起動(更新の反映など)の直後も、入れておいた曲を二度流さない', async () => {
+    const a = partyRoom();
+    await a.r.pollTick();
+    await addReq(a.r, 'R1000000000000000');
+    await a.r.pollTick();
+    const snap = JSON.parse(JSON.stringify(a.r.snapshot()));
+    a.tick(3 * 60 * 1000 + 30 * 1000); // 再起動している間にR1が流れ始めた
+    const b = newRoom({ now: a.now, fetch: a.r.fetch });
+    b.restore(snap);
+    b.tokens = a.r.tokens;
+    await b.pollTick();
+    assert.strictEqual(playPuts(a.calls), 0, '再起動後に、流れている曲を切った');
+    assert.strictEqual(b.history[0] && b.history[0].uri, 'spotify:track:R1000000000000000');
+    a.tick(3 * 60 * 1000); // R1が終わって次の曲へ
+    await b.pollTick();
+    assert.strictEqual(playPuts(a.calls), 0, 'R1が終わったときに、もう一度R1を流した');
+  });
+
+  await test('パーティーの想定(12人が40分間、検索・一覧・追加・お気に入り)でも、Spotifyへのアクセスが上限内に収まり、再生は一度も断られない', async () => {
+    const { r, calls, tick, now, guest } = partyRoom();
+    const FRIENDS = 12;
+    const LINKED = 5; // 開発モードのSpotifyアプリは、連携できるのが5人まで
+    for (let i = 0; i < LINKED; i++) r.guests['phone' + i] = guest(i);
+    const start = now();
+    const END = start + 40 * 60 * 1000;
+    let seed = 42;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+    const statuses = { ok: 0, busy: 0, other: 0 };
+    const busyWaits = [];
+    const others = [];
+    const call = async (q) => {
+      const res = await r.handle(req(q));
+      if (res.status === 200) statuses.ok++;
+      else if (res.status === 503 && res.json.busy) {
+        statuses.busy++;
+        busyWaits.push(res.json.retryMs);
+      } else {
+        statuses.other++;
+        others.push(`${q.path} ${res.status} ${JSON.stringify(res.json).slice(0, 120)}`);
+      }
+      return res;
+    };
+    // 友だちごとの「次に何かする時刻」
+    const nextAt = Array.from({ length: FRIENDS }, () => start + Math.floor(rand() * 60000));
+    let nextPoll = start;
+    let lastTrack = null;
+    let adds = 0;
+    while (now() < END) {
+      if (now() >= nextPoll) {
+        await r.pollTick();
+        nextPoll = now() + r.nextPollDelay(10000, true);
+        // 曲が変わったら、連携している人の画面が「お気に入りに入っているか」を確かめる
+        const t = r.playback && r.playback.track && r.playback.track.uri;
+        if (t && t !== lastTrack) {
+          lastTrack = t;
+          for (let i = 0; i < LINKED; i++) await call({ path: '/api/my/saved', query: { clientId: 'phone' + i, uris: t } });
+        }
+      }
+      for (let i = 0; i < FRIENDS; i++) {
+        if (now() < nextAt[i]) continue;
+        const cid = 'phone' + i;
+        const linked = i < LINKED;
+        const roll = rand();
+        if (!linked || roll < 0.5) {
+          // 検索: 打ちながら3回(0.5秒止まるごとに)検索して、1曲リクエスト
+          const word = 'artist' + Math.floor(rand() * 40);
+          for (const q of [word.slice(0, 3), word.slice(0, 6), word]) {
+            await call({ path: '/api/search', query: { q } });
+          }
+          if (rand() < 0.5) continue;
+          adds++;
+          await call({ method: 'POST', path: '/api/queue', body: { uri: `spotify:track:Q${String(adds).padStart(15, '0')}`, name: 'Q' + adds, user: '友だち' + i, clientId: cid } });
+        } else if (roll < 0.75) {
+          await call({ path: '/api/my/liked', query: { clientId: cid } });
+          await call({ path: '/api/my/playlists', query: { clientId: cid } });
+          for (const offset of [0, 50, 100]) await call({ path: '/api/my/playlist-tracks', query: { clientId: cid, id: 'PL00000000000000000001', offset: String(offset) } });
+        } else {
+          await call({ method: 'POST', path: '/api/my/save', body: { clientId: cid, uri: `spotify:track:L${String(Math.floor(rand() * 50)).padStart(15, '0')}` } });
+        }
+        nextAt[i] = now() + 60000 + Math.floor(rand() * 180000); // 1〜4分ごとに何かする
+      }
+      tick(1000);
+    }
+    // 30秒ごとの窓で数える
+    let maxWindow = 0;
+    let j = 0;
+    for (let i = 0; i < calls.length; i++) {
+      while (calls[i].at - calls[j].at >= 30000) j++;
+      maxWindow = Math.max(maxWindow, i - j + 1);
+    }
+    const perMin = (calls.length / 40).toFixed(1);
+    console.log(`    (参考) 40分で${calls.length}回(1分あたり${perMin}回)・30秒あたり最大${maxWindow}回・混雑で断ったのは${statuses.busy}回・リクエスト${adds}曲`);
+    assert.ok(maxWindow <= 60, `30秒に${maxWindow}回もSpotifyを呼んだ`);
+    assert.strictEqual(statuses.other, 0, '想定外のエラーがあった: ' + others.slice(0, 3).join(' | '));
+    assert.strictEqual(r.pollErr, null, String(r.pollErr));
+    // 断られても数秒待てば使える(画面は自動でやり直す)
+    assert.ok(busyWaits.every((ms) => ms <= 30000), JSON.stringify(busyWaits.slice(0, 5)));
+    // リクエストは順番に流れている(40分 ≒ 13曲)
+    assert.ok(r.history.filter((h) => h.source === 'request').length >= 10, `流れたリクエストが少ない: ${r.history.length}`);
+  });
+
+  await test('パーティーの想定: 以前のやり方(3秒ごとの確認・検索の使い回しなし)より、Spotifyへのアクセスが大幅に少ない', async () => {
+    // 誰も操作していない1時間(ホストの音楽だけ流れている)。以前は3秒ごとに確認していたので1時間で1200回
+    const { r, calls, tick, now } = partyRoom();
+    const end = now() + 3600 * 1000;
+    let next = now();
+    while (now() < end) {
+      if (now() >= next) {
+        await r.pollTick();
+        next = now() + r.nextPollDelay(10000, false);
+      }
+      tick(500);
+    }
+    const n = spotifyCalls(calls, /GET \/me\/player$/);
+    assert.ok(n <= 200, `見ている人がいないのに1時間で${n}回も確認した`);
+  });
+
   console.log(failures === 0 ? '\nすべて成功' : `\n${failures}件失敗`);
   process.exit(failures === 0 ? 0 : 1);
 })();

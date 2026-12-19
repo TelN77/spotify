@@ -42,13 +42,19 @@ const player = {
   contextPlays: [],
   /** 秒数を入れると、Spotify API(/v1/...)へのアクセスに 429 + その Retry-After を返す */
   blockSeconds: 0,
+  /** true: キューが空になっても止まらず、本物のように別の曲(おすすめ等)を流し続ける */
+  autoContinue: false,
+  autoN: 0,
+  /** true: 音楽を流している端末が無い(ホストがSpotifyアプリを開いていない) */
+  noDevice: false,
 };
 
 function advance() {
+  if (player.noDevice) return; // 流している端末が無い間は曲も進まない
   // 曲が終わっていたらキューの先頭へ進める(キューが空なら最後の曲で停止)
   while (Date.now() - player.current.startedAt >= TRACK_MS) {
     const endedAt = player.current.startedAt + TRACK_MS;
-    const next = player.queue.shift();
+    const next = player.queue.shift() || (player.autoContinue ? 'spotify:track:AUTO' + ++player.autoN : null);
     if (!next) {
       player.current.stoppedAt = endedAt;
       return;
@@ -117,6 +123,10 @@ const fake = http.createServer((req, res) => {
     }
     if (p === '/v1/me/library/contains') {
       return send(200, (url.searchParams.get('uris') || '').split(',').map((u) => player.liked.has(u)));
+    }
+    if (player.noDevice && p.startsWith('/v1/me/player')) {
+      if (p === '/v1/me/player' && req.method === 'GET') return send(204);
+      return send(404, { error: { status: 404, message: 'Player command failed: No active device found', reason: 'NO_ACTIVE_DEVICE' } });
     }
     if (p === '/v1/me/player' && req.method === 'GET') {
       const c = player.current;
@@ -210,11 +220,12 @@ const fake = http.createServer((req, res) => {
 // サーバーの起動(クラウド版は wrangler dev、PC版は node server.js)
 // ---------------------------------------------------------------------------
 
-function startServer(target, persistDir) {
-  return target === 'pc' ? startPc(persistDir) : startWorker(persistDir);
+/** extra: テスト用に追加する設定(例: { QUIET_STOP_MS: '8000' }) */
+function startServer(target, persistDir, extra = {}) {
+  return target === 'pc' ? startPc(persistDir, extra) : startWorker(persistDir, extra);
 }
 
-function startPc(persistDir) {
+function startPc(persistDir, extra = {}) {
   const child = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: {
@@ -229,6 +240,7 @@ function startPc(persistDir) {
       POLL_INTERVAL_MS: '800',
       SPOTIFY_ACCOUNTS_BASE: `http://127.0.0.1:${FAKE_PORT}`,
       SPOTIFY_API_BASE: `http://127.0.0.1:${FAKE_PORT}/v1`,
+      ...extra,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
@@ -240,7 +252,7 @@ function startPc(persistDir) {
   return child;
 }
 
-function startWorker(persistDir) {
+function startWorker(persistDir, extra = {}) {
   const args = [
     'wrangler', 'dev',
     '--port', String(WORKER_PORT),
@@ -254,6 +266,7 @@ function startWorker(persistDir) {
     '--var', `SPOTIFY_ACCOUNTS_BASE:http://127.0.0.1:${FAKE_PORT}`,
     '--var', `SPOTIFY_API_BASE:http://127.0.0.1:${FAKE_PORT}/v1`,
     '--show-interactive-dev-session=false',
+    ...Object.entries(extra).flatMap(([k, v]) => ['--var', `${k}:${v}`]),
   ];
   // npx を挟むと停止シグナルが wrangler に届かないので、直接 node で起動する
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'node_modules', 'wrangler', 'bin', 'wrangler.js'), ...args.slice(1)], {

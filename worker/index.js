@@ -16,13 +16,21 @@ import core from '../core/room.js';
 const { JamRoom } = core;
 
 /**
- * 再生中のポーリング間隔。次の1曲は常にSpotifyのキューに載せてあるので、
- * 確認が数秒遅れても曲は途切れない(Spotifyのアクセス制限にかからないよう控えめにする)
+ * 再生中、画面を開いている人がいるときのポーリング間隔(いなければ3倍)。
+ * 次の1曲は常にSpotifyのキューに載せてあるので、確認が遅れても曲は途切れない。
+ * Spotifyのアクセス回数の上限を使い切らないよう控えめにし、曲の終わりの直後だけ必ず確かめる
  */
-const DEFAULT_POLL_MS = 5000;
+const DEFAULT_POLL_MS = 10000;
 /** 再生していない(一時停止・端末なし)ときのポーリング間隔 */
 const IDLE_POLL_MS = 30000;
-/** 再生も画面アクセスもない状態がこれだけ続いたらポーリングを止める(次のアクセスで再開) */
+/** 最後のアクセスからこの時間は「画面を開いている人がいる」とみなす(ライブ配信が使えない端末のため) */
+const WATCH_GRACE_MS = 60 * 1000;
+/**
+ * 誰も画面を開いておらず、リクエストも無い状態がこれだけ続いたら、再生中でもポーリングを止める(次のアクセスで再開)。
+ * ホストが一人で音楽を聴いているだけの間に、Spotifyのアクセス回数の上限を使ってしまわないように
+ */
+const QUIET_STOP_MS = 20 * 60 * 1000;
+/** 再生もアクセスもない状態がこれだけ続いたらポーリングを止める(次のアクセスで再開) */
 const DEEP_IDLE_MS = 2 * 60 * 60 * 1000;
 
 export default {
@@ -46,8 +54,12 @@ export class JamRoomDO {
     this.ctx = ctx;
     this.env = env;
     this.pollMs = Number(env.POLL_INTERVAL_MS) || DEFAULT_POLL_MS;
+    // 通しテストで時間を短くするための設定(普段は既定値)
+    this.quietStopMs = Number(env.QUIET_STOP_MS) || QUIET_STOP_MS;
+    this.watchGraceMs = Number(env.WATCH_GRACE_MS) || WATCH_GRACE_MS;
     this.sse = new Set();
-    this.lastRequestAt = Date.now();
+    // 再起動直後は「誰も使っていない」扱い(使っている人の画面はすぐつなぎ直してくるので、そこで再開する)
+    this.lastRequestAt = 0;
     this.encoder = new TextEncoder();
 
     this.room = new JamRoom({
@@ -149,11 +161,13 @@ export class JamRoomDO {
       console.log('[alarm] 長時間再生がないためポーリングを停止(次のアクセスで再開)');
       return;
     }
+    const watched = this.sse.size > 0 || now - this.lastRequestAt < this.watchGraceMs;
+    if (!watched && !this.room.hasWork && now - this.lastRequestAt > this.quietStopMs) {
+      console.log('[alarm] しばらく誰も使っていないためポーリングを停止(次のアクセスで再開)');
+      return;
+    }
     if (!this.room.isPlaying) return this.scheduleAlarm(IDLE_POLL_MS);
-    // 曲の終わりの直後にも確認して、「再生中」の表示をすぐ次の曲に切り替える
-    const end = this.room.msUntilTrackEnd();
-    const next = end == null ? this.pollMs : Math.min(this.pollMs, Math.max(Math.min(1000, this.pollMs), end + 1500));
-    await this.scheduleAlarm(next);
+    await this.scheduleAlarm(this.room.nextPollDelay(this.pollMs, watched));
   }
 
   /**

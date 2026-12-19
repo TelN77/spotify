@@ -16,12 +16,21 @@ require('dotenv').config();
 const { JamRoom } = require('./core/room.js');
 
 const PORT = Number(process.env.PORT || 8888);
-const POLL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
+/** 再生中、画面を開いている人がいるときのポーリング間隔(いなければ3倍。曲の終わりの直後は必ず確かめる) */
+const POLL_MS = Number(process.env.POLL_INTERVAL_MS || 10000);
+const IDLE_POLL_MS = 30000;
+/** 最後のアクセスからこの時間は「画面を開いている人がいる」とみなす */
+const WATCH_GRACE_MS = Number(process.env.WATCH_GRACE_MS) || 60 * 1000;
+/** 誰も使っておらずリクエストも無い状態がこれだけ続いたら、再生中でもポーリングを止める(次のアクセスで再開) */
+const QUIET_STOP_MS = Number(process.env.QUIET_STOP_MS) || 20 * 60 * 1000;
+let lastRequestAt = 0;
 
 const DATA_DIR = process.env.JAM_DATA_DIR || path.join(__dirname, 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'tokens.json');
 const GUESTS_FILE = path.join(DATA_DIR, 'guests.json');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
+/** リクエスト・再生履歴・参加者なども含めた全部(再起動してもリクエストが消えないように) */
+const ROOM_FILE = path.join(DATA_DIR, 'room.json');
 
 // ---------------------------------------------------------------------------
 // 保存(以前のバージョンと同じファイル形式なので、ログイン情報はそのまま引き継がれる)
@@ -43,7 +52,10 @@ function persistToDisk(room) {
   const settings = fb ? { fallbackPlaylistId: fb.id, fallbackPointer: fb.pointer } : {};
   // Spotifyに止められている間に再起動しても、すぐ呼び直さないように残しておく
   if (room.rateLimitedUntil > Date.now()) settings.rateLimitedUntil = room.rateLimitedUntil;
+  // 止められたときの記録(原因の確認用)
+  if (room.lastRateLimit) settings.lastRateLimit = room.lastRateLimit;
   fs.writeFileSync(STATE_FILE, JSON.stringify(settings, null, 2));
+  fs.writeFileSync(ROOM_FILE, JSON.stringify(room.snapshot()));
 }
 
 // ---------------------------------------------------------------------------
@@ -71,11 +83,13 @@ const room = new JamRoom({
   schedulePoll: (ms) => setTimeout(() => room.pollTick(), ms),
 });
 
-room.restore({
-  tokens: readJson(TOKEN_FILE),
-  guests: readJson(GUESTS_FILE) || {},
-  settings: readJson(STATE_FILE) || {},
-});
+{
+  const saved = readJson(ROOM_FILE);
+  const tokens = readJson(TOKEN_FILE);
+  const guests = readJson(GUESTS_FILE) || {};
+  // ログイン情報は以前からのファイル(tokens.json / guests.json)を正とする
+  room.restore(saved ? { ...saved, tokens, guests } : { tokens, guests, settings: readJson(STATE_FILE) || {} });
+}
 
 // ---------------------------------------------------------------------------
 // HTTP サーバー
@@ -101,6 +115,8 @@ function hostCodeOf(req) {
 }
 
 app.get('/api/events', (req, res) => {
+  lastRequestAt = Date.now();
+  ensurePolling();
   if (!room.checkAccess(accessCodeOf(req), hostCodeOf(req))) {
     return res.status(401).json({ error: '合言葉が違います', needCode: true });
   }
@@ -123,6 +139,7 @@ app.get('/api/events', (req, res) => {
 app.get(['/host', '/host/'], (req, res) => res.redirect('/#host'));
 
 app.all(['/login', '/callback', '/api/*'], async (req, res) => {
+  lastRequestAt = Date.now();
   const r = await room.handle({
     method: req.method,
     path: req.path,
@@ -132,16 +149,49 @@ app.all(['/login', '/callback', '/api/*'], async (req, res) => {
     code: accessCodeOf(req),
     hostCode: hostCodeOf(req),
   });
+  ensurePolling();
   if (r.redirect) return res.redirect(r.status || 302, r.redirect);
   if (r.html !== undefined) return res.status(r.status).type('html').send(r.html);
   return res.status(r.status).json(r.json);
 });
 
 // ---------------------------------------------------------------------------
+// 再生監視ループ(クラウド版のアラームと同じ考え方で間隔を決める)
+// ---------------------------------------------------------------------------
+
+let pollTimer = null;
+function schedulePolling(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollLoop, ms);
+}
+function ensurePolling() {
+  if (!pollTimer && room.tokens) schedulePolling(300);
+}
+async function pollLoop() {
+  pollTimer = null;
+  try {
+    await room.pollTick();
+  } catch (e) {
+    console.error('[poll] 失敗:', e && e.message);
+  }
+  if (!room.tokens) return; // ホスト未ログイン(ログインで再開)
+  // Spotifyに止められている間は呼ばずに、解けるまで待つ
+  const blocked = room.rateLimitRemainingMs();
+  if (blocked > 0) return schedulePolling(blocked + 2000);
+  const now = Date.now();
+  const watched = sseClients.size > 0 || now - lastRequestAt < WATCH_GRACE_MS;
+  if (!watched && !room.hasWork && now - lastRequestAt > QUIET_STOP_MS) {
+    console.log('[poll] しばらく誰も使っていないためポーリングを停止(次のアクセスで再開)');
+    return;
+  }
+  schedulePolling(room.isPlaying ? room.nextPollDelay(POLL_MS, watched) : IDLE_POLL_MS);
+}
+
+// ---------------------------------------------------------------------------
 
 if (require.main === module) {
-  setInterval(() => room.pollTick(), POLL_MS);
-  room.pollTick();
+  lastRequestAt = Date.now(); // 起動直後は少し見張る
+  schedulePolling(300);
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Jam Queue Manager: http://127.0.0.1:${PORT}`);
     console.log(`スマホからは http://<このPCのLAN IP>:${PORT} でアクセスしてください`);

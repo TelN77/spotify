@@ -59,6 +59,8 @@ const MAX_MEMBERS = 500;
 const LOCAL_SWITCH_MS = 2000;
 /** ローカルファイルへ切り替えてから、流れ始めたかを判断するまでの猶予 */
 const LOCAL_CHECK_MS = 8000;
+/** これより長く再生状態を確かめられなかったら、記憶ではなく今のSpotifyの状態に合わせ直す */
+const RESYNC_GAP_MS = 90 * 1000;
 /** 最後のアクセスからこの時間内なら「今アプリを開いている」とみなす(ライブ配信が使えない端末用) */
 const ONLINE_MS = 40 * 1000;
 /** 友だちから届いた「Dashboardに登録して」のお願い(メールアドレス)の保存期間と上限 */
@@ -70,9 +72,29 @@ const MAX_REG_REQUESTS = 30;
  * Spotifyが指定した時間(Retry-After)は短く切り詰めずに守る
  */
 const MAX_RATE_LIMIT_SEC = 48 * 3600;
-/** 友だちのお気に入り・プレイリストを覚えておく時間(同じ一覧を開き直すたびにSpotifyへ聞かない) */
-const GUEST_CACHE_MS = 3 * 60 * 1000;
-const MAX_GUEST_CACHE = 300;
+/**
+ * 友だちのお気に入り・プレイリストを覚えておく時間(同じ一覧を開き直すたびにSpotifyへ聞かない)。
+ * プレイリストは集まりの最中にはほぼ変わらないので長めに。お気に入りは♡で追加したら捨てる
+ */
+const GUEST_CACHE_MS = { liked: 10 * 60 * 1000, default: 30 * 60 * 1000 };
+const MAX_GUEST_CACHE = 400;
+/** 検索結果を覚えておく時間(みんなで共通。同じ言葉の検索ではSpotifyへ聞かない) */
+const SEARCH_CACHE_MS = 30 * 60 * 1000;
+const MAX_SEARCH_CACHE = 300;
+
+/**
+ * Spotifyへのアクセスの上限(アプリ側の安全装置)。
+ * 開発モードの上限は公開されていない(直近30秒の回数と、開発者アカウントごとの回数の上限がある)。
+ * 超えると何時間も止められ、再生の見張りまで止まってしまうので、友だちの閲覧(検索・一覧)は控えめに絞り、
+ * 再生の見張り(数秒〜十数秒に1回)は常に通す
+ */
+const CALL_WINDOW_MS = 30 * 1000;
+/** 直近30秒に、検索・ライブラリの閲覧で使ってよい回数 */
+const BROWSE_CALLS_PER_WINDOW = 25;
+/** 直近30秒に、本人の操作(ログイン・お気に入り追加・プレイリスト設定)も含めて使ってよい回数 */
+const USER_CALLS_PER_WINDOW = 40;
+/** 1時間に、検索・ライブラリの閲覧で使ってよい回数(何かの不具合で呼び続けても回数の上限を使い切らないように) */
+const BROWSE_CALLS_PER_HOUR = 600;
 
 /** 待ち時間を「約3時間20分」のように表す */
 function formatWait(ms) {
@@ -93,7 +115,7 @@ const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
 const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-19.3';
+const APP_VERSION = '2026-12-19.4';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -427,6 +449,19 @@ class JamRoom {
     this.rateLimitStreak = 0;
     /** 友だちのライブラリ(お気に入り・プレイリスト)の一時保存 */
     this.guestCache = new Map();
+    /** 検索結果の一時保存(みんなで共通) */
+    this.searchCache = new Map();
+    /** Spotifyへのアクセスの記録(時刻と種類)。上限の判定と、ホスト画面での確認用 */
+    this.callLog = [];
+    /** Spotifyへのアクセス回数(日ごと。保存する) */
+    this.callStats = { date: '', play: 0, user: 0, browse: 0, refused: 0 };
+    /** 最後に429になったときの記録(Spotifyが指定した待ち時間) */
+    this.lastRateLimit = null;
+    /** リピート解除を最後に試した時刻(端末が受け付けないとき、毎回呼ばないように) */
+    this.repeatOffTriedAt = 0;
+    /** キューへの投入に失敗したとき、次に試してよい時刻(失敗し続ける端末で呼び続けないように) */
+    this.enqueueRetryAt = 0;
+    this.enqueueFailStreak = 0;
     /** いまSpotifyへ送っている途中のリクエスト(この間は取り消し・並べ替え不可) */
     this.sendingId = null;
     /** 同じ曲の投入が続けて失敗した回数 { uri, count } */
@@ -440,6 +475,7 @@ class JamRoom {
     this.lastProgressMs = null;
     this.lastPlayingAt = 0;
     this.correctionCooldownUntil = 0; // 強制補正の連発防止
+    this.lastPollOkAt = 0; // 最後に再生状態を確かめられた時刻(再起動直後は0)
     /** limit上限に引っかかったエンドポイントは次回から最初から下げて呼ぶ(無駄なリクエストを省く) */
     this.limitCaps = {};
     /**
@@ -491,6 +527,8 @@ class JamRoom {
       removedMembers: this.removedMembers,
       hostDevices: this.hostDevices,
       rateLimitedUntil: this.rateLimitedUntil,
+      lastRateLimit: this.lastRateLimit,
+      callStats: this.callStats,
     };
   }
 
@@ -522,6 +560,8 @@ class JamRoom {
     this.regRequests = snap.regRequests && typeof snap.regRequests === 'object' ? snap.regRequests : {};
     this.removedMembers = snap.removedMembers && typeof snap.removedMembers === 'object' ? snap.removedMembers : {};
     this.rateLimitedUntil = Number(snap.rateLimitedUntil || (snap.settings && snap.settings.rateLimitedUntil)) || 0;
+    this.lastRateLimit = snap.lastRateLimit || (snap.settings && snap.settings.lastRateLimit) || null;
+    if (snap.callStats && typeof snap.callStats === 'object') this.callStats = { ...this.callStats, ...snap.callStats };
     this.hostDevices = Array.isArray(snap.hostDevices) ? snap.hostDevices : [];
   }
 
@@ -570,6 +610,8 @@ class JamRoom {
     if (!t) throw new Error('not authorized');
     // Spotifyから「アクセスが多すぎる」と言われている間は呼ばない(呼ぶほど制限が長引く)
     if (this.now() < this.rateLimitedUntil) throw this.rateLimitError();
+    const { priority = 'play', ...fetchOpts } = opts;
+    this.takeCallBudget(priority);
     if (this.now() > (t.expires_at || 0) - 30000) {
       await this.refreshToken(t);
       this.persist();
@@ -579,8 +621,8 @@ class JamRoom {
     if (this.limitCaps[key]) p = p.replace(/([?&]limit=)\d+/, `$1${this.limitCaps[key]}`);
 
     const res = await this.fetch(this.apiBase + p, {
-      ...opts,
-      headers: { Authorization: `Bearer ${t.access_token}`, ...(opts.headers || {}) },
+      ...fetchOpts,
+      headers: { Authorization: `Bearer ${t.access_token}`, ...(fetchOpts.headers || {}) },
     });
     if (res.status === 401 && !retried) {
       await this.refreshToken(t);
@@ -596,6 +638,16 @@ class JamRoom {
       const fallback = quota ? 3600 : Math.min(5 * 2 ** (this.rateLimitStreak - 1), 600);
       const sec = Math.min(Math.max(Number(header) || fallback, 1), MAX_RATE_LIMIT_SEC);
       this.rateLimitedUntil = Math.max(this.rateLimitedUntil, this.now() + sec * 1000);
+      // 何が原因だったか後から確かめられるように残す(Spotifyが指定した秒数・直前のアクセス数)
+      this.lastRateLimit = {
+        at: this.now(),
+        retryAfter: header == null ? null : String(header).slice(0, 20),
+        sec,
+        quota,
+        endpoint: key,
+        calls30s: this.callLog.length,
+        callsHour: this.callsThisHour(),
+      };
       this.log.warn(`[spotify] 429 アクセス制限 ${key}: ${sec}秒待ちます${quota ? '(回数の上限)' : ''} ${text.slice(0, 200)}`);
       this.persist();
       this.onChange();
@@ -632,6 +684,73 @@ class JamRoom {
     }
   }
 
+  /**
+   * Spotifyを1回呼ぶ前に、上限を超えないか確かめて記録する。
+   * 閲覧(browse)・本人の操作(user)は上限を超えるなら「混み合っています」で断る(少し待てば使える)。
+   * 再生の見張り(play)は止めると音楽が途切れるので常に通す
+   */
+  takeCallBudget(priority) {
+    const now = this.now();
+    while (this.callLog.length && now - this.callLog[0].at >= CALL_WINDOW_MS) this.callLog.shift();
+    this.rollCallStats();
+    const n = this.callLog.length;
+    if (priority === 'browse' || priority === 'user') {
+      const cap = priority === 'browse' ? BROWSE_CALLS_PER_WINDOW : USER_CALLS_PER_WINDOW;
+      const counted = priority === 'browse' ? this.callLog.filter((c) => c.kind === 'browse').length : n;
+      if (counted >= cap) {
+        const list = priority === 'browse' ? this.callLog.filter((c) => c.kind === 'browse') : this.callLog;
+        const freeAt = list[counted - cap].at + CALL_WINDOW_MS;
+        throw this.busyError(freeAt - now);
+      }
+      if (priority === 'browse' && this.browseThisHour() >= BROWSE_CALLS_PER_HOUR) {
+        throw this.busyError(this.hourStart + 3600 * 1000 - now, true);
+      }
+    }
+    this.callLog.push({ at: now, kind: priority });
+    this.callStats[priority] = (this.callStats[priority] || 0) + 1;
+    if (priority === 'browse') this.browseHour.push(now);
+    this.allHour.push(now);
+  }
+
+  /** 直近1時間のアクセス回数(すべての種類) */
+  callsThisHour() {
+    const now = this.now();
+    if (!this.allHour) this.allHour = [];
+    while (this.allHour.length && now - this.allHour[0] >= 3600 * 1000) this.allHour.shift();
+    return this.allHour.length;
+  }
+
+  /** 直近1時間の閲覧の回数 */
+  browseThisHour() {
+    const now = this.now();
+    if (!this.browseHour) this.browseHour = [];
+    while (this.browseHour.length && now - this.browseHour[0] >= 3600 * 1000) this.browseHour.shift();
+    this.hourStart = this.browseHour.length ? this.browseHour[0] : now;
+    return this.browseHour.length;
+  }
+
+  /** 日付が変わったら回数を数え直す(日本時間) */
+  rollCallStats() {
+    const date = new Date(this.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    if (this.callStats.date !== date) this.callStats = { date, play: 0, user: 0, browse: 0, refused: 0 };
+    if (!this.browseHour) this.browseHour = [];
+    this.callsThisHour();
+  }
+
+  busyError(waitMs, long = false) {
+    this.callStats.refused = (this.callStats.refused || 0) + 1;
+    const ms = Math.max(500, Math.ceil(waitMs));
+    const err = new Error(
+      long
+        ? `たくさん使われたため、検索・一覧の読み込みを${formatWait(ms)}休みます(再生と、リクエスト済みの曲は大丈夫です)`
+        : '今アクセスが混み合っています。数秒待ってからもう一度試してください'
+    );
+    err.status = 503;
+    err.busy = true;
+    err.retryMs = ms;
+    return err;
+  }
+
   rateLimitError() {
     const wait = formatWait(this.rateLimitedUntil - this.now());
     const err = new Error(`Spotifyから「アクセスが多すぎる」と言われたため、${wait}待っています(時間が来たら自動で再開します)`);
@@ -642,6 +761,35 @@ class JamRoom {
   /** Spotifyに止められている残り時間(止められていなければ0) */
   rateLimitRemainingMs() {
     return Math.max(0, this.rateLimitedUntil - this.now());
+  }
+
+  /** 見張りを続ける必要があるか(リクエスト待ち、またはSpotifyに投入済みのリクエストがある) */
+  get hasWork() {
+    return this.pending.length > 0 || !!(this.queuedTrack && this.queuedTrack.source === 'request');
+  }
+
+  /**
+   * 再生中、次に再生状態を確かめるまでの時間。
+   * 次の1曲は常にSpotifyのキューに載せてあるので、確認は間をあけても曲は途切れない。
+   * 曲の終わりの直後にだけは必ず確かめて、表示と次の曲の投入を早くする。
+   * @param baseMs 画面を開いている人がいるときの間隔
+   * @param watched 画面を開いている人がいるか(いなければ間隔を3倍にする)
+   */
+  nextPollDelay(baseMs, watched) {
+    let d = watched ? baseMs : baseMs * 3;
+    const end = this.msUntilTrackEnd();
+    if (end != null) {
+      const qt = this.queuedTrack;
+      if (qt && qt.local) {
+        // 次がローカルファイルなら、終わり際の切り替え時刻を決めるため、残り8秒ごろに一度確かめる
+        d = Math.min(d, Math.max(300, end - 8000));
+      } else {
+        d = Math.min(d, Math.max(Math.min(1000, baseMs), end + 1500));
+      }
+    }
+    // 次の曲がまだSpotifyに入っていないなら早めに
+    if (!this.queuedTrack && this.pending.length) d = Math.min(d, baseMs);
+    return d;
   }
 
   /** 再生中の曲が終わるまでの時間の見込み(分からなければ null) */
@@ -658,7 +806,8 @@ class JamRoom {
   async guestCached(g, key, fn) {
     const k = `${g.id || String(g.access_token || '').slice(-16)}|${key}`;
     const hit = this.guestCache.get(k);
-    if (hit && this.now() - hit.at < GUEST_CACHE_MS) return hit.value;
+    const ttl = key.startsWith('liked:') ? GUEST_CACHE_MS.liked : GUEST_CACHE_MS.default;
+    if (hit && this.now() - hit.at < ttl) return hit.value;
     const value = await fn();
     this.guestCache.delete(k);
     this.guestCache.set(k, { at: this.now(), value });
@@ -681,7 +830,7 @@ class JamRoom {
    * 2026年2月の仕様変更で /playlists/{id}/tracks は開発モードのアプリから使えなくなり
    * 403を返すため、まず後継の /playlists/{id}/items を使い、駄目なら旧APIへフォールバックする。
    */
-  async fetchPlaylistPage(token, id, offset, limit = 50) {
+  async fetchPlaylistPage(token, id, offset, limit = 50, priority = 'play') {
     const qs = `limit=${limit}&offset=${offset}`;
     const attempts = [`/playlists/${id}/items?${qs}`, `/playlists/${id}/tracks?${qs}`];
     // プレイリスト本体の取得は最初の100曲しか返さず offset も効かないので、1ページ目の予備にだけ使う
@@ -690,7 +839,7 @@ class JamRoom {
     let lastErr = null;
     for (const pathname of attempts) {
       try {
-        const page = await this.apiWith(token, pathname);
+        const page = await this.apiWith(token, pathname, { priority });
         const pager = playlistPager(page);
         // 2ページ目以降は、追加できない曲(削除済み・ポッドキャスト等)だけのページもそのまま受け入れる
         if (extractPlaylistEntries(page).length > 0 || (pager && (pager.items.length === 0 || offset > 0))) {
@@ -714,7 +863,7 @@ class JamRoom {
     let meta = knownMeta;
     if (!meta) {
       try {
-        const m = await this.api(`/playlists/${id}?fields=name,images`);
+        const m = await this.api(`/playlists/${id}?fields=name,images`, { priority: 'user' });
         meta = { name: m.name, image: m.images && m.images.length ? m.images[m.images.length - 1].url : null };
       } catch (e) {
         this.log.error('[playlist] メタ情報の取得に失敗(曲一覧の取得は続行):', e.message);
@@ -724,7 +873,7 @@ class JamRoom {
     const tracks = [];
     let offset = 0;
     for (let pages = 0; tracks.length < this.maxPlaylistTracks && offset != null && pages < 40; pages++) {
-      const page = await this.fetchPlaylistPage(this.tokens, id, offset);
+      const page = await this.fetchPlaylistPage(this.tokens, id, offset, 50, 'user');
       tracks.push(...extractPlaylistEntries(page, offset, id));
       offset = nextPlaylistOffset(page, offset);
     }
@@ -1134,6 +1283,55 @@ class JamRoom {
     this.persist();
   }
 
+  /**
+   * 前回の確認のあと、今の曲が終わり、さらに「次に再生」に入れた曲も終わるほど時間がたったか
+   * (曲の長さで判断する。短い曲が続いたときも、流れ終わった曲を流し直さないように)
+   */
+  queuedMayHaveFinished() {
+    const p = this.playback;
+    const qt = this.queuedTrack;
+    if (!qt || !qt.durationMs || !p || !p.active || !p.isPlaying || !p.track || !p.track.durationMs) return false;
+    const lastEnd = (p.fetchedAt || 0) + p.track.durationMs - (p.progressMs || 0);
+    return this.now() > lastEnd + qt.durationMs;
+  }
+
+  /**
+   * 長い空白の後に、今のSpotifyの状態へ合わせ直す。
+   * 「次に再生」に入れておいた曲が、流れている/まだ待っている/もう流れ終わった のどれかを確かめる
+   */
+  async resyncAfterGap(cur) {
+    const prevUri = this.lastTrackUri;
+    this.localCheck = null;
+    this.lastTrackUri = null; // 「曲が変わった」とみなして補正しないように
+    this.lastProgressMs = null;
+    this.enqueuedThisTrack = 0;
+    const qt = this.queuedTrack;
+    if (!qt) return;
+    if (isSameTrack(cur, qt.uri)) {
+      this.markQueuedAsPlayed(); // 今流れている
+      return;
+    }
+    // ローカルファイルはSpotifyのキューに入れていない(今の曲の終わりに切り替える)ので、そのまま待つ
+    if (qt.local) return;
+    const q = await this.getSpotifyQueue();
+    if (!q) return; // 確かめられなければ、記憶のまま(次の確認でまた見る)
+    if (q.length && isSameTrack(q[0], qt.uri)) return; // まだ「次に再生」で待っている
+    if (prevUri && sameUri(cur.uri, prevUri)) {
+      // 前と同じ曲のまま(一時停止・端末が一時的に見えなくなった等)なので、入れた曲はまだ流れていない
+      if (q.some((t) => isSameTrack(t, qt.uri))) return; // ホストが手で入れた曲の後ろで待っている
+      // Spotifyの「次に再生」から消えている(端末の切り替え等)。もう一度入れ直す
+      this.log.log('[player] 「次に再生」から消えていたので入れ直します:', qt.name);
+      const fb = this.fallback;
+      if (qt.source === 'playlist' && fb && fb.tracks.length && qt.playlistIndex != null) fb.pointer = qt.playlistIndex;
+      this.queuedTrack = null;
+      this.persist();
+      return;
+    }
+    // キューの曲は、流れていた曲の次に流れる。空白の間に流れ終わったとみなす(もう一度は流さない)
+    this.log.log('[player] 確認できなかった間に流れ終わったとみなします:', qt.name);
+    this.markQueuedAsPlayed();
+  }
+
   /** 交代の記録が増え続けないよう、古いものから捨てる */
   pruneLastPlayed() {
     const keys = Object.keys(this.userLastPlayedAt);
@@ -1159,8 +1357,16 @@ class JamRoom {
       const cur = st.item;
       if (st.is_playing) this.lastPlayingAt = this.now();
 
+      // 長く確かめられなかった後(誰も使っていない間の休止・Spotifyに止められていた・再起動)は、
+      // その間にSpotify側で曲が進んでいる。前の記憶のまま「想定外の曲」と判断して補正すると、
+      // 流れている曲を途中で切って、もう流れたリクエストをもう一度流してしまう。今の状態に合わせ直す
+      const resync = !this.lastPollOkAt || this.now() - this.lastPollOkAt > RESYNC_GAP_MS || this.queuedMayHaveFinished();
+      this.lastPollOkAt = this.now();
+      if (resync) await this.resyncAfterGap(cur);
+
       // リピート再生が有効だとキューより優先され、同じ曲が延々と流れて交通整理が破綻する
-      if (st.repeat_state && st.repeat_state !== 'off') {
+      if (st.repeat_state && st.repeat_state !== 'off' && this.now() - this.repeatOffTriedAt > 60 * 1000) {
+        this.repeatOffTriedAt = this.now();
         try {
           await this.api('/me/player/repeat?state=off', { method: 'PUT' });
           this.log.log('[player] リピート再生をオフにしました');
@@ -1237,9 +1443,25 @@ class JamRoom {
       // 曲の終わり際に投入する方式だと、それより前にスキップを押したとき
       // 次の曲が用意されておらず交通整理から外れてしまうため。
       // 一時停止中も載せておく(一時停止中にスキップされても、意図した曲に進むように)
-      if (!this.queuedTrack) {
+      if (!this.queuedTrack && this.now() >= this.enqueueRetryAt) {
         const next = this.pickNext();
-        if (next) await this.enqueueToSpotify(next);
+        if (next) {
+          try {
+            await this.enqueueToSpotify(next);
+            this.enqueueFailStreak = 0;
+            this.enqueueRetryAt = 0;
+          } catch (e) {
+            // 端末が受け付けない等で失敗し続けるとき、確認のたびに何回も呼ばないよう間をあける
+            // (1回目はすぐやり直す。続けて失敗したら10秒→20秒→…最大2分。曲自体が受け付けられない場合は3回で飛ばすので対象外)
+            if (e.status !== 429 && !this.isTrackRejected(e, next)) {
+              this.enqueueFailStreak++;
+              if (this.enqueueFailStreak >= 2) {
+                this.enqueueRetryAt = this.now() + Math.min(10000 * 2 ** (this.enqueueFailStreak - 2), 120000);
+              }
+            }
+            throw e;
+          }
+        }
       }
 
       // 次がローカルファイルの曲なら(キューに入れられないので)、今の曲の終わり際に直接切り替える
@@ -1450,6 +1672,7 @@ class JamRoom {
       if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
       return json({ error: 'not found' }, 404);
     } catch (e) {
+      if (e && e.busy) return json({ error: e.message, busy: true, retryMs: e.retryMs }, 503);
       return json({ error: String((e && e.message) || e) }, e && e.status === 429 ? 429 : 500);
     }
   }
@@ -1501,7 +1724,7 @@ class JamRoom {
       });
       const t = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: this.now() + j.expires_in * 1000 };
       if (st.role === 'guest') {
-        const me = await this.apiWith(t, '/me');
+        const me = await this.apiWith(t, '/me', { priority: 'play' }); // ログインの途中は断ると手続きがやり直しになるので常に通す
         this.guests[st.clientId] = { ...t, name: me.display_name || 'guest', id: me.id, scope: j.scope || '' };
         // 連携できた = Dashboardへの登録が済んだので、登録のお願い(メールアドレス)は消す
         delete this.regRequests[ownerKey(st.clientId)];
@@ -1511,7 +1734,7 @@ class JamRoom {
       if (st.verify && this.tokens) {
         // 「この端末はホストの端末」の確認だけ。別の人のアカウントだったら、今のホストを差し替えない
         await this.warmUp();
-        const me = await this.apiWith(t, '/me');
+        const me = await this.apiWith(t, '/me', { priority: 'play' }); // ログインの途中は断ると手続きがやり直しになるので常に通す
         if (!this.hostProfile || me.id !== this.hostProfile.id) {
           return htmlPage(403, HOST_VERIFY_FAILED_HTML);
         }
@@ -1680,7 +1903,21 @@ class JamRoom {
     const requests = Object.entries(this.regRequests)
       .sort((a, b) => a[1].at - b[1].at)
       .map(([key, r]) => ({ key, name: (this.members[key] && this.members[key].name) || r.name || null, at: r.at, email: isHost ? r.email : null }));
-    return json({ members, requests, isHostDevice: isHost, hostCodeSet: !!this.hostCode, now });
+    return json({ members, requests, isHostDevice: isHost, hostCodeSet: !!this.hostCode, now, usage: isHost ? this.usageStats() : null });
+  }
+
+  /** Spotifyへのアクセス回数と、止められたときの記録(本番で止められたときの原因調べ用) */
+  usageStats() {
+    const now = this.now();
+    while (this.callLog.length && now - this.callLog[0].at >= CALL_WINDOW_MS) this.callLog.shift();
+    this.rollCallStats();
+    return {
+      today: { ...this.callStats },
+      last30s: this.callLog.length,
+      lastHour: this.callsThisHour(),
+      rateLimitMs: this.rateLimitRemainingMs() || null,
+      lastRateLimit: this.lastRateLimit,
+    };
   }
 
   /** 友だちが「Dashboardに登録してほしい」とメールアドレスを送る */
@@ -1805,10 +2042,18 @@ class JamRoom {
 
   async search(query) {
     if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
-    const q = String(query.q || '').trim();
+    const q = String(query.q || '').trim().slice(0, 100);
     if (!q) return json({ tracks: [] });
-    const r = await this.api(`/search?type=track&limit=${SEARCH_LIMIT}&q=` + encodeURIComponent(q));
-    return json({ tracks: ((r && r.tracks && r.tracks.items) || []).map(trackInfo) });
+    // 同じ言葉の検索は、誰が検索してもSpotifyへ聞き直さない
+    const key = q.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
+    const hit = this.searchCache.get(key);
+    if (hit && this.now() - hit.at < SEARCH_CACHE_MS) return json({ tracks: hit.tracks });
+    const r = await this.api(`/search?type=track&limit=${SEARCH_LIMIT}&q=` + encodeURIComponent(q), { priority: 'browse' });
+    const tracks = ((r && r.tracks && r.tracks.items) || []).map(trackInfo);
+    this.searchCache.delete(key);
+    this.searchCache.set(key, { at: this.now(), tracks });
+    while (this.searchCache.size > MAX_SEARCH_CACHE) this.searchCache.delete(this.searchCache.keys().next().value);
+    return json({ tracks });
   }
 
   // ---- ゲストの自分ライブラリ(要ゲストのSpotify連携) ----
@@ -1820,7 +2065,7 @@ class JamRoom {
   /** 保存済みのゲスト情報にSpotifyのユーザーIDが無ければ補う(旧バージョンからの移行用) */
   async ensureGuestId(g) {
     if (g.id) return;
-    const me = await this.apiWith(g, '/me');
+    const me = await this.apiWith(g, '/me', { priority: 'user' });
     g.id = me.id;
     if (!g.name) g.name = me.display_name;
     this.persist();
@@ -1859,11 +2104,11 @@ class JamRoom {
     };
     if (this.guestCanSave(g) === false) return json(reconnect, 403);
     try {
-      await this.apiWith(g, '/me/library?uris=' + encodeURIComponent(uri), { method: 'PUT' });
+      await this.apiWith(g, '/me/library?uris=' + encodeURIComponent(uri), { method: 'PUT', priority: 'user' });
     } catch (e) {
       if (e.status === 404 || e.status === 405) {
         // 新しいAPIが使えない場合は旧API
-        await this.apiWith(g, '/me/tracks?ids=' + uri.split(':')[2], { method: 'PUT' });
+        await this.apiWith(g, '/me/tracks?ids=' + uri.split(':')[2], { method: 'PUT', priority: 'user' });
       } else if (e.status === 401 || e.status === 403) {
         this.log.warn('[guest] お気に入り追加を拒否された:', e.message);
         return json(reconnect, 403);
@@ -1883,11 +2128,11 @@ class JamRoom {
     if (!uris.length) return json({ saved: {} });
     let flags = null;
     try {
-      flags = await this.apiWith(g, '/me/library/contains?uris=' + uris.map(encodeURIComponent).join(','));
+      flags = await this.apiWith(g, '/me/library/contains?uris=' + uris.map(encodeURIComponent).join(','), { priority: 'browse' });
     } catch (e) {
       if (e.status === 404 || e.status === 405) {
         try {
-          flags = await this.apiWith(g, '/me/tracks/contains?ids=' + uris.map((u) => u.split(':')[2]).join(','));
+          flags = await this.apiWith(g, '/me/tracks/contains?ids=' + uris.map((u) => u.split(':')[2]).join(','), { priority: 'browse' });
         } catch {
           flags = null;
         }
@@ -1910,7 +2155,7 @@ class JamRoom {
     if (!g) return json({ error: 'Spotify未連携です' }, 409);
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     const result = await this.guestCached(g, `liked:${offset}`, async () => {
-      const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`);
+      const r = await this.apiWith(g, `/me/tracks?limit=50&offset=${offset}`, { priority: 'browse' });
       const items = (r && r.items) || [];
       return {
         tracks: extractTracks(r),
@@ -1929,7 +2174,7 @@ class JamRoom {
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     await this.ensureGuestId(g);
     const result = await this.guestCached(g, `playlists:${offset}`, async () => {
-      const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`);
+      const r = await this.apiWith(g, `/me/playlists?limit=50&offset=${offset}`, { priority: 'browse' });
       const own = ownPlaylistsOnly(r.items, g.id);
       return {
         playlists: own.map((p) => ({
@@ -1953,7 +2198,7 @@ class JamRoom {
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
     if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return json({ error: 'プレイリストIDが不正です' }, 400);
     const result = await this.guestCached(g, `pl:${id}:${offset}`, async () => {
-      const page = await this.fetchPlaylistPage(g, id, offset);
+      const page = await this.fetchPlaylistPage(g, id, offset, 50, 'browse');
       return { tracks: extractPlaylistEntries(page, offset, id), nextOffset: nextPlaylistOffset(page, offset) };
     });
     if (this.tokens && !this.hostProfile) await this.warmUp();
@@ -2129,19 +2374,23 @@ class JamRoom {
     if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
     await this.warmUp();
     const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
-    const r = await this.api(`/me/playlists?limit=50&offset=${offset}`);
-    const own = ownPlaylistsOnly(r.items, this.hostProfile && this.hostProfile.id);
-    return json({
-      playlists: own.map((p) => ({
-        id: p.id,
-        name: p.name,
-        image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
-        count: playlistTrackCount(p),
-        owner: p.owner ? p.owner.display_name : null,
-      })),
-      hidden: (r.items || []).filter(Boolean).length - own.length,
-      nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+    const hostKey = { id: 'host:' + ((this.hostProfile && this.hostProfile.id) || '') };
+    const result = await this.guestCached(hostKey, `hostlists:${offset}`, async () => {
+      const r = await this.api(`/me/playlists?limit=50&offset=${offset}`, { priority: 'browse' });
+      const own = ownPlaylistsOnly(r.items, this.hostProfile && this.hostProfile.id);
+      return {
+        playlists: own.map((p) => ({
+          id: p.id,
+          name: p.name,
+          image: p.images && p.images.length ? p.images[p.images.length - 1].url : null,
+          count: playlistTrackCount(p),
+          owner: p.owner ? p.owner.display_name : null,
+        })),
+        hidden: (r.items || []).filter(Boolean).length - own.length,
+        nextOffset: r.next ? offset + ((r.items || []).length || 50) : null,
+      };
     });
+    return json(result);
   }
 
   async setPlaylist(body) {
@@ -2186,7 +2435,7 @@ class JamRoom {
       '/me/playlists?limit=5',
     ]) {
       try {
-        const r = await this.api(pathname);
+        const r = await this.api(pathname, { priority: 'browse' });
         const entries = extractPlaylistEntries(r);
         results[pathname] = {
           ok: true,
