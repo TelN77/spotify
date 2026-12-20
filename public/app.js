@@ -14,6 +14,24 @@ function newClientId() {
   else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
+/**
+ * LINEの中から「外のブラウザで開く」で来たとき、LINEの中で使っていた名前・合言葉・端末のIDを引き継ぐ
+ * (引き継がないと、自分の名前が「別のスマホで使われています」になってしまう)。
+ * URLの # 以降はサーバーに送られない。読んだらすぐURLから消す
+ */
+(() => {
+  const m = location.hash.match(/^#handoff=(.+)$/);
+  if (!m) return;
+  try {
+    const h = JSON.parse(decodeURIComponent(m[1]));
+    // このブラウザでまだ名前を決めていないときだけ引き継ぐ(決めてあれば、そちらを優先)
+    const fresh = !localStorage.getItem('jam.name');
+    if (fresh && typeof h.cid === 'string' && /^[0-9a-f-]{32,36}$/i.test(h.cid)) localStorage.setItem('jam.clientId', h.cid);
+    if (fresh && typeof h.name === 'string' && h.name) localStorage.setItem('jam.name', h.name.slice(0, 40));
+    if (!localStorage.getItem('jam.code') && typeof h.code === 'string' && h.code) localStorage.setItem('jam.code', h.code.slice(0, 200));
+  } catch { /* 読めなければ、合言葉と名前を入れ直してもらう */ }
+  history.replaceState(null, '', location.pathname);
+})();
 const clientId = localStorage.getItem('jam.clientId') || newClientId();
 localStorage.setItem('jam.clientId', clientId);
 
@@ -41,6 +59,52 @@ function esc(s) {
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
   );
+}
+
+// ---------------------------------------------------------------------------
+// LINEの中のブラウザで開いたとき(Spotify連携がうまくいかないことがあるので、外のブラウザを案内する)
+// ---------------------------------------------------------------------------
+
+const inLine = / Line\/\d/.test(navigator.userAgent);
+/** 外のブラウザ(Safari・Chrome)で開き直すURL。名前・合言葉・端末のIDは # の後ろに入れて引き継ぐ */
+function externalUrl() {
+  const h = encodeURIComponent(JSON.stringify({ cid: clientId, name: myName, code: accessCode }));
+  return `${location.origin}/?openExternalBrowser=1#handoff=${h}`;
+}
+document.addEventListener(
+  'click',
+  (e) => {
+    if (!e.target.closest('[data-open-external]')) return;
+    e.preventDefault();
+    location.href = externalUrl();
+  },
+  true
+);
+if (inLine) {
+  let closed = false;
+  try {
+    closed = localStorage.getItem('jam.lineNoticeClosed') === '1';
+  } catch { /* 無視 */ }
+  if (!closed) $('line-notice').classList.remove('hidden');
+}
+$('line-notice-close').addEventListener('click', () => {
+  $('line-notice').classList.add('hidden');
+  try {
+    localStorage.setItem('jam.lineNoticeClosed', '1');
+  } catch { /* 無視 */ }
+});
+
+// ---------------------------------------------------------------------------
+// 画面の下に少しだけ出す一言
+// ---------------------------------------------------------------------------
+
+let toastTimer = null;
+function toast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
 }
 
 // 曲数はSpotifyの応答に含まれないことがあるので、その場合は件数を出さない
@@ -281,8 +345,12 @@ function connectHtml() {
     ? `<div class="muted reg-hint">✅ ホストに登録をお願い済みです。ホストが登録したら、上の「Spotifyと連携する」をもう一度押してください。</div>`
     : `<div class="muted reg-hint">「登録されていません」と出た人は、ホストに登録してもらう必要があります。<br>
         <button class="btn btn-small" data-open-register>📩 メールアドレスを送って登録をお願いする</button></div>`;
+  const lineHint = inLine
+    ? `<div class="muted reg-hint">⚠️ LINEの中だと連携できないことがあります。<a href="#" data-open-external>外のブラウザで開く</a></div>`
+    : '';
   return `
     <p class="muted">自分のSpotifyアカウントと連携すると、お気に入りや自分のプレイリストから曲を選べます。</p>
+    ${lineHint}
     <a class="btn btn-primary" href="${esc(guestLoginUrl())}">Spotifyと連携する</a>
     ${hint}`;
 }
@@ -412,8 +480,16 @@ let state = null;
 /** Spotifyに止められている場合、解ける時刻(この端末の時計で) */
 let rateLimitUntil = 0;
 
+/** この画面を開いたときの版。新しい版が出たら、次に画面に戻ってきたときに読み込み直す */
+let loadedVersion = null;
+let newVersionReady = false;
+
 function applyState(s) {
   state = s;
+  if (s.version) {
+    if (!loadedVersion) loadedVersion = s.version;
+    else if (s.version !== loadedVersion) newVersionReady = true;
+  }
   rateLimitUntil = s.rateLimitMs ? Date.now() + s.rateLimitMs : 0;
   if (Array.isArray(s.removed) && s.removed.includes(myOwner)) handleRemoved();
   else removedHandled = false; // 名前を入れ直して戻れた
@@ -498,7 +574,13 @@ document.addEventListener('visibilitychange', () => {
     lastMessageAt = 0;
   }, 60000);
 });
-document.addEventListener('visibilitychange', () => reconnectIfStale(5000));
+document.addEventListener('visibilitychange', () => {
+  // 新しい版が出ていたら、画面に戻ってきたときに読み込み直す(古い画面のままだと動かない機能がある)。
+  // 名前などを入力している途中なら、消えないように読み込み直さない
+  const typing = !!document.querySelector('.modal:not(.hidden)');
+  if (document.visibilityState === 'visible' && newVersionReady && !typing) location.reload();
+  else reconnectIfStale(5000);
+});
 window.addEventListener('pageshow', () => reconnectIfStale(5000));
 setInterval(() => reconnectIfStale(45000), 10000);
 
@@ -767,6 +849,10 @@ function renderState() {
     auth.innerHTML = authHtml;
     auth.dataset.rendered = authHtml;
   }
+  const clearable = state.pending.filter((t) => !t.queued).length;
+  const clearBtn = $('clear-requests-btn');
+  clearBtn.textContent = clearable ? `🧹 リクエストを全部消す（${clearable}曲）` : '🧹 リクエストを全部消す';
+  clearBtn.disabled = clearable === 0;
   const fb = state.fallback;
   let info = fb ? `設定中: ${fb.name}（${fb.count}曲）` : '未設定';
   if (fb && fb.localCount) {
@@ -847,11 +933,13 @@ function bindAddList(container) {
     btn.disabled = true;
     btn.textContent = '…';
     try {
-      await jsonFetch('/api/queue', {
+      const r = await jsonFetch('/api/queue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...t, user: myName, clientId }),
       });
+      // 順番は、ほかの人の追加で公平になるよう後から変わることがあるので「今のところ」
+      toast(r.position ? `追加しました（今のところ${r.position}番目）` : '追加しました');
       btn.textContent = '✓';
       btn.classList.add('added');
       setTimeout(() => {
@@ -1332,6 +1420,24 @@ $('auth-area').addEventListener('click', async (e) => {
   }
 });
 
+$('clear-requests-btn').addEventListener('click', async () => {
+  const n = state ? state.pending.filter((t) => !t.queued).length : 0;
+  if (!n) return;
+  if (!confirm(`リクエスト待ちの曲（${n}曲）を全部消しますか？\n\n・元には戻せません\n・Spotifyに「投入済み」の1曲は消せません`)) return;
+  $('clear-requests-btn').disabled = true;
+  try {
+    const r = await jsonFetch('/api/host/clear-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId }),
+    });
+    toast(`${r.removed}曲消しました`);
+  } catch (e) {
+    alert(e.message);
+    $('clear-requests-btn').disabled = false;
+  }
+});
+
 $('skip-btn').addEventListener('click', async () => {
   if (!confirm('再生中の曲をスキップしますか？')) return;
   try {
@@ -1429,8 +1535,67 @@ function regRequestsHtml(r) {
     </div>`;
 }
 
+/** Spotifyに止められたときの記録で、きっかけになった操作の呼び名 */
+const ENDPOINT_LABELS = {
+  '/search': '検索',
+  '/me/player': '再生の確認',
+  '/me/player/queue': '「次に再生」への追加',
+  '/me/player/play': '曲の切り替え',
+  '/me/player/next': 'スキップ',
+  '/me/player/repeat': 'リピートをオフにする',
+  '/me': 'アカウントの確認',
+  '/me/tracks': 'お気に入りの一覧',
+  '/me/library': 'お気に入りに追加',
+  '/me/library/contains': 'お気に入りか確認',
+  '/me/tracks/contains': 'お気に入りか確認',
+  '/me/playlists': 'プレイリストの一覧',
+  '/playlists/:id/items': 'プレイリストの曲',
+  '/playlists/:id': 'プレイリストの情報',
+};
+function waitLabel(sec) {
+  if (sec < 60) return `${sec}秒`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `約${min}分`;
+  return `約${Math.floor(min / 60)}時間${min % 60 ? (min % 60) + '分' : ''}`;
+}
+function timeLabel(ms) {
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** ホスト画面: Spotifyに止められたとき、Spotifyが指定した待ち時間などをそのまま見せる */
+function renderLimitInfo(u) {
+  const el = $('limit-info');
+  const rl = u && u.lastRateLimit;
+  const active = !!(u && u.rateLimitMs);
+  // 今止められているか、1週間以内に止められた記録があるときだけ出す
+  if (!rl || (!active && Date.now() - rl.at > 7 * 24 * 3600 * 1000)) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const given = rl.retryAfter != null && rl.retryAfter !== '';
+  const givenSec = Number(rl.retryAfter);
+  const wait = given
+    ? `${esc(rl.retryAfter)}${Number.isFinite(givenSec) ? `秒（${waitLabel(givenSec)}）待つように` : ''}`
+    : `指定なし（このアプリの判断で${waitLabel(rl.sec)}待ちます）`;
+  const what = ENDPOINT_LABELS[rl.endpoint] || '';
+  el.classList.toggle('active', active);
+  el.classList.remove('hidden');
+  el.innerHTML = `<div><b>${active ? '⏳ 今、Spotifyに止められています' : '前回Spotifyに止められたときの記録'}</b></div>
+    <dl>
+      <dt>止められた時刻</dt><dd>${timeLabel(rl.at)}</dd>
+      <dt>Spotifyの指定</dt><dd>${wait}</dd>
+      ${active ? `<dt>再開の予定</dt><dd>${timeLabel(Date.now() + u.rateLimitMs)}ごろ</dd>` : ''}
+      <dt>種類</dt><dd>${rl.quota ? '回数の上限（QUOTA_EXCEEDED）' : '短い時間のアクセス集中'}</dd>
+      <dt>きっかけ</dt><dd>${what ? esc(what) + ' <span class="raw">' + esc(rl.endpoint) + '</span>' : esc(rl.endpoint)}</dd>
+      <dt>直前のアクセス</dt><dd>30秒で${Number(rl.calls30s) || 0}回<br>1時間で${Number(rl.callsHour) || 0}回</dd>
+    </dl>`;
+}
+
 let lastMembersHtml = '';
 function renderMembers(r) {
+  renderLimitInfo(r.usage);
   const online = r.members.filter((m) => m.online).length;
   const linked = r.members.filter((m) => m.spotify).length;
   $('members-count').textContent = `（今開いている ${online}人・Spotify連携 ${linked}人）`;

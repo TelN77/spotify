@@ -14,6 +14,15 @@
     <a href="#" class="view-link host-only">← みんなの画面</a>
   </header>
 
+  <!-- LINEの中で開いたときだけ出す -->
+  <div id="line-notice" class="notice hidden">
+    <div>LINEの中で開いています。<b>お気に入り・プレイリストから選ぶ（Spotify連携）</b>は、LINEの中だとうまくいかないことがあります。</div>
+    <div class="notice-actions">
+      <a href="#" class="btn btn-small btn-primary" data-open-external>外のブラウザで開く</a>
+      <button class="btn btn-small" id="line-notice-close">このまま使う</button>
+    </div>
+    <div class="muted small-note">検索からのリクエストは、このままで大丈夫です。</div>
+  </div>
   <div id="banner" class="banner hidden"></div>
 
   <!-- 再生中 -->
@@ -88,6 +97,7 @@
     <h2>⚙️ ホスト設定</h2>
     <div id="host-body">
       <div id="auth-area"></div>
+      <div id="limit-info" class="limit-info hidden"></div>
       <div class="field">
         <label>誰もリクエストしていない時に流すプレイリスト</label>
         <button id="host-pl-browse" class="btn btn-wide">📀 自分のプレイリスト一覧から選ぶ</button>
@@ -109,6 +119,10 @@
           Spotifyの「次に再生」に見覚えのない曲が溜まってしまった場合は、
           Spotifyアプリの「[次に再生]をクリア」で一度空にしてください（APIからは消せません）。
         </div>
+      </div>
+      <div class="field">
+        <button id="clear-requests-btn" class="btn btn-wide">🧹 リクエストを全部消す</button>
+        <div class="muted small-note">前の会の残りを片付けるときなどに。Spotifyに「投入済み」の1曲は消せません。</div>
       </div>
       <div class="field muted small-note">
         <a href="#" id="forget-host-code" style="color:var(--muted)">この端末に覚えたホスト用の合言葉を消す</a>（スマホを人に貸すときなど）
@@ -132,6 +146,8 @@
   </section>
 
   <footer id="app-version" class="app-footer muted"></footer>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <!-- 名前入力モーダル -->
   <div id="name-modal" class="modal hidden">

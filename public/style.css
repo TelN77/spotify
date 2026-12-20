@@ -41,6 +41,54 @@ h1 { font-size: 1.15rem; }
   white-space: pre-wrap;
 }
 
+/* LINEの中で開いたときのお知らせ */
+.notice {
+  background: #10283f;
+  border: 1px solid #2f6aa3;
+  color: #cfe6ff;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 0.85rem;
+  margin-bottom: 12px;
+}
+.notice-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.notice-actions .btn { text-decoration: none; }
+
+/* 曲を追加したときの一言(画面の下に少しだけ出す) */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  background: #2e7d4f;
+  color: #fff;
+  padding: 10px 16px;
+  border-radius: 22px;
+  font-size: 0.9rem;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  z-index: 50;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* ホスト画面: Spotifyに止められたときの詳しい記録 */
+.limit-info {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--card2);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+.limit-info.active { background: #5a3a00; border: 1px solid #a97b1e; color: #ffd88a; }
+.limit-info dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin-top: 4px; }
+.limit-info dt { color: var(--muted); white-space: nowrap; }
+.limit-info.active dt { color: #e8c27a; }
+.limit-info dd { overflow-wrap: anywhere; }
+.limit-info .raw { opacity: 0.75; font-size: 0.72rem; }
+
 .card {
   background: var(--card);
   border-radius: 14px;
@@ -295,3 +343,6 @@ input[type="email"], input[type="password"] {
 .connected-bar b { color: var(--text); }
 .reg-hint { margin-top: 12px; font-size: 0.78rem; }
 .reg-hint .btn { margin-top: 6px; }
+
+/* ホスト画面: 消す曲が無いときの「リクエストを全部消す」 */
+#clear-requests-btn:disabled { opacity: 0.45; }

@@ -23,6 +23,7 @@ const WORKER_PORT = 8799;
 const CODE = 'test-code';
 /** ホスト用の合言葉(テスト用の偽物) */
 const HOST_CODE = 'test-host-code';
+const T0 = Date.now();
 const TRACK_MS = 6000; // テストを速く終えるため1曲6秒にする
 const BASE = `http://127.0.0.1:${WORKER_PORT}`;
 const TARGET = process.argv.includes('--pc') ? 'pc' : 'worker';
@@ -47,10 +48,13 @@ const player = {
   autoN: 0,
   /** true: 音楽を流している端末が無い(ホストがSpotifyアプリを開いていない) */
   noDevice: false,
+  /** true: 今の曲のまま進めない(画面の確認をゆっくりしたいテスト用) */
+  hold: false,
+  trace: [],
 };
 
 function advance() {
-  if (player.noDevice) return; // 流している端末が無い間は曲も進まない
+  if (player.noDevice || player.hold) return; // 流している端末が無い間(と hold 中)は曲も進まない
   // 曲が終わっていたらキューの先頭へ進める(キューが空なら最後の曲で停止)
   while (Date.now() - player.current.startedAt >= TRACK_MS) {
     const endedAt = player.current.startedAt + TRACK_MS;
@@ -102,6 +106,8 @@ const fake = http.createServer((req, res) => {
     const p = url.pathname;
     player.requestCount = (player.requestCount || 0) + 1;
     advance();
+    // 失敗したときの手がかり(いつ・何を呼ばれ、そのとき何が流れていたか)
+    player.trace.push(`${((Date.now() - T0) / 1000).toFixed(1)}s ${req.method} ${p} 再生中=${shortName(player.current.uri)}${player.current.stoppedAt ? '(停止)' : ''} キュー=${player.queue.map(shortName)}`);
 
     if (p === '/api/token') {
       player.tokenRequests++;
@@ -133,7 +139,7 @@ const fake = http.createServer((req, res) => {
       const playing = !c.stoppedAt;
       return send(200, {
         is_playing: playing,
-        progress_ms: playing ? Date.now() - c.startedAt : TRACK_MS,
+        progress_ms: playing ? (player.hold ? 1000 : Date.now() - c.startedAt) : TRACK_MS,
         repeat_state: player.repeat,
         device: { name: 'FakeSpeaker' },
         item: trackObj(c.uri),
@@ -447,6 +453,9 @@ async function main() {
     });
 
     await step('リクエストを追加できる', async () => {
+      // 友だちがリクエストを始める時点では、ホストのSpotifyで曲が流れている。
+      // (起動に時間がかかって最初の曲が終わっていると、偽のSpotifyが「停止中」になり、結果が毎回変わってしまうため)
+      player.current = { uri: 'spotify:track:start', startedAt: Date.now() };
       const add = (n, user, clientId) =>
         api('/api/queue', { method: 'POST', body: JSON.stringify({ uri: 'spotify:track:' + n, name: n, user, clientId }) });
       for (const [n, u, c] of [['A1', 'taro', 'c1'], ['A2', 'taro', 'c1'], ['B1', 'hana', 'c2']]) {
@@ -531,7 +540,8 @@ async function main() {
     await step('画面を閉じていても、交通整理された順に再生が進む', async () => {
       const played = player.playLog.filter((u) => u !== 'spotify:track:start').map((u) => u.split(':').pop());
       // taro → hana → taro の順(同じ人が連続しない)、その後プレイリストへ
-      assert.deepStrictEqual(played.slice(0, 3), ['A1', 'B1', 'A2'], '再生順: ' + played.join(', '));
+      const why = () => '\n' + worker.getLog().split('\n').filter((l) => /\[(alarm|player|queue|local|poll|spotify)\]/.test(l)).slice(-25).join('\n') + '\n' + player.trace.slice(-40).join('\n');
+      assert.deepStrictEqual(played.slice(0, 3), ['A1', 'B1', 'A2'], '再生順: ' + played.join(', ') + why());
       // その後はプレイリストの順(ローカルファイルの曲も順番通り)
       assert.deepStrictEqual(played.slice(3, 6), ['P1', 'L1', 'P2'], '再生順: ' + played.join(', '));
       assert.deepStrictEqual(player.contextPlays, [LOCAL], 'ローカルファイルの流し方が想定外: ' + JSON.stringify(player.contextPlays) + ' 再生順: ' + played.join(', '));

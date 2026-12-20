@@ -58,8 +58,14 @@ export class JamRoomDO {
     this.quietStopMs = Number(env.QUIET_STOP_MS) || QUIET_STOP_MS;
     this.watchGraceMs = Number(env.WATCH_GRACE_MS) || WATCH_GRACE_MS;
     this.sse = new Set();
-    // 再起動直後は「誰も使っていない」扱い(使っている人の画面はすぐつなぎ直してくるので、そこで再開する)
     this.lastRequestAt = 0;
+    /**
+     * この入れ物が起動した時刻。Cloudflareは、しばらくアクセスが無いと入れ物をメモリから外し、
+     * 次のアラームで作り直す(更新の反映でも作り直す)。そのとき「最後のアクセス」の記録は消えるので、
+     * 起動した時刻からも数えて、作り直された直後にポーリングを止めてしまわないようにする
+     * (止めると、画面を誰も開いていない間にプレイリストの曲が「次に再生」へ入らなくなる)
+     */
+    this.bootAt = Date.now();
     this.encoder = new TextEncoder();
 
     this.room = new JamRoom({
@@ -156,13 +162,14 @@ export class JamRoomDO {
       return;
     }
     const now = Date.now();
-    const lastActivity = Math.max(this.room.lastPlayingAt, this.lastRequestAt);
+    const lastUse = Math.max(this.lastRequestAt, this.bootAt);
+    const lastActivity = Math.max(this.room.lastPlayingAt, lastUse);
     if (!this.room.isPlaying && now - lastActivity > DEEP_IDLE_MS) {
       console.log('[alarm] 長時間再生がないためポーリングを停止(次のアクセスで再開)');
       return;
     }
     const watched = this.sse.size > 0 || now - this.lastRequestAt < this.watchGraceMs;
-    if (!watched && !this.room.hasWork && now - this.lastRequestAt > this.quietStopMs) {
+    if (!watched && !this.room.hasWork && now - lastUse > this.quietStopMs) {
       console.log('[alarm] しばらく誰も使っていないためポーリングを停止(次のアクセスで再開)');
       return;
     }

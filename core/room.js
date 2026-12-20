@@ -115,7 +115,7 @@ const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
 const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-19.4';
+const APP_VERSION = '2026-12-20.1';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -1666,6 +1666,7 @@ class JamRoom {
       if (path === '/api/host/register-done' && method === 'POST') return this.registerDone(body, level);
       if (path === '/api/host/kick' && method === 'POST') return this.hostKick(body, level);
       if (path === '/api/host/remove' && method === 'POST') return this.hostRemove(body, level);
+      if (path === '/api/host/clear-requests' && method === 'POST') return this.hostClearRequests(body, level);
       if (path === '/api/register-request' && method === 'POST') return this.registerRequest(body);
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
@@ -2328,7 +2329,31 @@ class JamRoom {
     this.onChange();
     // 何もキューに載っていない状態なら、すぐに投入されるようポーリングを前倒しする
     if (!this.queuedTrack) this.schedulePoll(300);
-    return json({ ok: true, id: item.id });
+    return json({ ok: true, id: item.id, position: this.positionOf(item.id) });
+  }
+
+  /** 「次に再生」の何番目か(画面の番号と同じ。投入済みの1曲が1番目)。順番は公平になるよう後から変わることがある */
+  positionOf(id) {
+    const i = this.computePreview(this.pending.length + 2).findIndex((t) => t.id === id);
+    return i >= 0 ? i + 1 : null;
+  }
+
+  /**
+   * ホスト画面から、リクエスト待ちの曲を全部消す(前の会の残りを片付けるときなど)。
+   * Spotifyに投入済み(送信中)の1曲はSpotify側に残るので、記録もそのままにする
+   */
+  hostClearRequests(body, level = 'host') {
+    if (!this.canSeePrivate(level, String(body.clientId || ''))) return json({ error: 'ホストの端末からだけ操作できます' }, 403);
+    const keep = (t) => (this.queuedTrack && this.queuedTrack.id === t.id) || this.sendingId === t.id;
+    const before = this.pending.length;
+    this.pending = this.pending.filter(keep);
+    const removed = before - this.pending.length;
+    if (removed) {
+      this.log.log(`[queue] ホスト画面からリクエストを全部消しました(${removed}曲)`);
+      this.persist();
+      this.onChange();
+    }
+    return json({ ok: true, removed, kept: this.pending.length });
   }
 
   removeRequest(id, clientId) {

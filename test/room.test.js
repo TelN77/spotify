@@ -845,6 +845,41 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(r.fallback.tracks[229].uri, 'spotify:track:T229');
   });
 
+  console.log('リクエストの番号・全部消す');
+
+  await test('曲を追加すると「次に再生」の何番目に入ったかが返る(同じ人の曲は続かない順で数える)', async () => {
+    const r = newRoom({ fetch: fakeSpotify() });
+    const add = (uri, user, cid) => r.handle(req({ method: 'POST', path: '/api/queue', body: { uri, name: uri, user, clientId: cid } }));
+    assert.strictEqual((await add('spotify:track:A1', 'たろう', 'taro')).json.position, 1);
+    assert.strictEqual((await add('spotify:track:A2', 'たろう', 'taro')).json.position, 2);
+    // はなの曲は、たろうの2曲目より前に入る
+    assert.strictEqual((await add('spotify:track:B1', 'はな', 'hana')).json.position, 2);
+    const st = r.stateJson();
+    assert.deepStrictEqual(st.preview.map((t) => t.name), ['spotify:track:A1', 'spotify:track:B1', 'spotify:track:A2']);
+  });
+
+  await test('ホスト画面から、リクエスト待ちの曲を全部消せる(Spotifyに投入済みの1曲は残る)', async () => {
+    const r = newRoom({ fetch: fakeSpotify(), hostCode: 'HOSTPW' });
+    for (const [uri, user, cid] of [['spotify:track:A1', 'たろう', 'taro'], ['spotify:track:B1', 'はな', 'hana'], ['spotify:track:A2', 'たろう', 'taro']]) {
+      await r.handle(req({ method: 'POST', path: '/api/queue', body: { uri, name: uri, user, clientId: cid } }));
+    }
+    r.queuedTrack = { ...r.pending[0], source: 'request' };
+    // みんな用の合言葉ではできない
+    let res = await r.handle(req({ method: 'POST', path: '/api/host/clear-requests', body: { clientId: 'taro' } }));
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(r.pending.length, 3);
+    res = await r.handle(req({ hostCode: 'HOSTPW', method: 'POST', path: '/api/host/clear-requests', body: { clientId: 'host-phone' } }));
+    assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+    assert.deepStrictEqual([res.json.removed, res.json.kept], [2, 1]);
+    assert.deepStrictEqual(r.pending.map((t) => t.uri), ['spotify:track:A1'], '投入済みの曲まで消した');
+    // ホスト用の合言葉が未設定なら、ホストの端末からだけ
+    const r2 = newRoom({ fetch: fakeSpotify() });
+    await r2.handle(req({ method: 'POST', path: '/api/queue', body: { uri: 'spotify:track:A1', name: 'A1', user: 'たろう', clientId: 'taro' } }));
+    res = await r2.handle(req({ method: 'POST', path: '/api/host/clear-requests', body: { clientId: 'taro' } }));
+    assert.strictEqual(res.status, 403);
+    assert.strictEqual(r2.pending.length, 1);
+  });
+
   console.log('友だちが大勢で同時に使ったとき(Spotifyへのアクセス量)');
 
   /**
