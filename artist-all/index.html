@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <!--
+    Content-Security-Policy: このページで読み込み・通信できる先を限定する。
+      script / style は自サイトのファイルのみ(インラインスクリプト不可)
+      通信は Spotify の API と認証サーバーのみ
+      画像は Spotify の画像配信サーバーのみ
+  -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://i.scdn.co https://*.scdn.co https://*.spotifycdn.com; connect-src https://api.spotify.com https://accounts.spotify.com; base-uri 'self'; form-action 'self'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>全曲プレイリストメーカー</title>
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%B5%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="app-header">
+  <h1>🎵 全曲プレイリストメーカー</h1>
+  <div class="header-right">
+    <span id="user-name" class="user-name"></span>
+    <button id="btn-logout" type="button" class="btn btn-ghost btn-small hidden">ログアウト</button>
+  </div>
+</header>
+
+<main>
+
+<!-- 初期設定: Client ID の登録 -->
+<section id="screen-setup" class="screen hidden">
+  <div class="card">
+    <h2>初期設定 — Client ID の登録</h2>
+    <p>初回だけ、Spotify の開発者ダッシュボードでアプリを登録して <strong>Client ID</strong> を取得します。</p>
+    <ol class="steps">
+      <li><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> を開き、普段の Spotify アカウントでログイン</li>
+      <li>既存のアプリを使う場合はそのアプリを開き、<strong>Basic Information</strong> の <strong>Edit</strong> へ。新しく作る場合は <strong>Create app</strong></li>
+      <li><strong>Redirect URIs</strong> に下の URL を<strong>1文字も変えずに</strong>(末尾の <code>/</code> も含めて)追加
+        <div class="copy-row">
+          <code id="redirect-uri-display"></code>
+          <button type="button" id="btn-copy-uri" class="btn btn-small">コピー</button>
+        </div>
+      </li>
+      <li><strong>Web API</strong> にチェックして <strong>Save</strong></li>
+      <li>アプリの画面に表示される <strong>Client ID</strong> を下に貼り付けて保存</li>
+    </ol>
+    <form id="form-client-id" class="row">
+      <input type="text" id="input-client-id" placeholder="Client ID を貼り付け" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button type="submit" class="btn btn-primary">保存</button>
+    </form>
+  </div>
+</section>
+
+<!-- ログイン -->
+<section id="screen-login" class="screen hidden">
+  <div class="card center">
+    <h2>Spotify と接続</h2>
+    <p>プレイリストの作成と、既存プレイリストへの追加を許可してください。</p>
+    <button id="btn-login" type="button" class="btn btn-primary btn-large">Spotify でログイン</button>
+    <p id="login-error" class="error hidden"></p>
+    <button id="btn-change-client" type="button" class="btn btn-ghost btn-small">Client ID を変更</button>
+  </div>
+</section>
+
+<!-- メイン画面: 上から順に操作するステップ式(スマホで縦スクロールだけで完結) -->
+<section id="screen-app" class="screen hidden">
+
+  <!-- STEP 1: アーティストを選ぶ(ルール1) -->
+  <div class="card" id="step-search">
+    <h2><span class="step-no">1</span>アーティストを選ぶ</h2>
+    <form id="form-search" class="row">
+      <input type="search" id="input-artist" placeholder="アーティスト名" autocomplete="off" enterkeyhint="search" required>
+      <button type="submit" class="btn btn-primary">検索</button>
+    </form>
+    <p class="note">同名の別アーティストを避けるため、画像と作品を確認してから選んでください。</p>
+    <ul id="candidates" class="candidates"></ul>
+    <div id="selected-artist" class="selected hidden"></div>
+  </div>
+
+  <!-- STEP 2: 曲を集める -->
+  <div class="card hidden" id="step-collect">
+    <h2><span class="step-no">2</span>曲を集める</h2>
+    <p class="note">アルバム・シングル・コンピレーション・参加作品をすべて調べます。曲数が多いと1〜2分かかります。</p>
+    <button id="btn-collect" type="button" class="btn btn-primary btn-large">曲を集める</button>
+  </div>
+
+  <!-- STEP 3: 結果の確認 -->
+  <div class="card hidden" id="step-review">
+    <h2><span class="step-no">3</span>結果を確認</h2>
+    <div id="warnings"></div>
+    <dl id="summary" class="summary"></dl>
+
+    <details id="dup-section" class="section" open>
+      <summary>重複候補 <span id="dup-count" class="count"></span></summary>
+      <p class="note">ISRC(録音ごとの国際コード)は違うが、曲名と長さがほぼ同じ曲です。プレイリストに<strong>入れない</strong>ものはチェックを外してください。</p>
+      <div id="dup-list"></div>
+    </details>
+
+    <details id="live-section" class="section">
+      <summary>ライブとして除外 <span id="live-count" class="count"></span></summary>
+      <p class="note">誤判定のものは「含める」にチェックしてください。</p>
+      <ul id="live-list" class="track-list"></ul>
+    </details>
+
+    <details id="unplayable-section" class="section">
+      <summary>再生不可で除外 <span id="unplayable-count" class="count"></span></summary>
+      <ul id="unplayable-list" class="track-list"></ul>
+    </details>
+
+    <details id="final-section" class="section">
+      <summary>プレイリストに入れる曲 <span id="final-count" class="count"></span></summary>
+      <ol id="final-list" class="track-list numbered"></ol>
+    </details>
+  </div>
+
+  <!-- STEP 4: プレイリストに出力 -->
+  <div class="card hidden" id="step-output">
+    <h2><span class="step-no">4</span>プレイリストに出力</h2>
+    <div class="mode-switch" role="radiogroup">
+      <label><input type="radio" name="mode" value="new" checked> 新しく作る</label>
+      <label><input type="radio" name="mode" value="existing"> 既存に追加</label>
+    </div>
+
+    <div id="mode-new">
+      <label class="field">プレイリスト名
+        <input type="text" id="input-playlist-name" autocomplete="off" required>
+      </label>
+      <p class="note">非公開で作成します。</p>
+    </div>
+
+    <div id="mode-existing" class="hidden">
+      <label class="field">追加先(自分のプレイリスト)
+        <select id="select-playlist"></select>
+      </label>
+      <p class="note">まだ入っていない曲だけを末尾に追加します(同じ曲かどうかは URI と ISRC で判定)。</p>
+    </div>
+
+    <button id="btn-run" type="button" class="btn btn-primary btn-large">実行</button>
+    <div id="run-result" class="result hidden"></div>
+  </div>
+</section>
+
+</main>
+
+<!-- 処理中の表示 -->
+<div id="progress" class="overlay hidden" aria-live="polite">
+  <div class="progress-box">
+    <div class="spinner"></div>
+    <p id="progress-msg">処理中…</p>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status"></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
