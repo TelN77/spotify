@@ -880,6 +880,65 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(r2.pending.length, 1);
   });
 
+  console.log('LINEの中→外のブラウザへの引き継ぎ');
+
+  const handoffRoom = () => {
+    let clock = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const r = newRoom({ fetch: fakeSpotify(), now: () => clock });
+    const call = (method, path, body = {}, query = {}) => r.handle(req({ method, path, body, query }));
+    return { r, call, advance: (ms) => (clock += ms) };
+  };
+
+  await test('引き継ぐと、名前・リクエスト・Spotify連携が外のブラウザへ移り、LINEの中のIDは使えなくなる', async () => {
+    const { r, call } = handoffRoom();
+    assert.strictEqual((await call('POST', '/api/name', { name: 'たろう', clientId: 'line-cid' })).status, 200);
+    await call('POST', '/api/queue', { uri: 'spotify:track:A1', name: 'A1', user: 'たろう', clientId: 'line-cid' });
+    r.guests['line-cid'] = { access_token: 'g', name: 'Taro', id: 'taro' };
+    const made = await call('POST', '/api/handoff', { clientId: 'line-cid' });
+    assert.strictEqual(made.status, 200);
+    assert.match(made.json.token, /^[0-9a-f]{32}$/);
+    assert.ok(!JSON.stringify(made.json).includes('line-cid'), '合図に端末のIDが入っている');
+    const got = await call('POST', '/api/handoff/claim', { token: made.json.token, clientId: 'safari-cid' });
+    assert.strictEqual(got.status, 200, JSON.stringify(got.json));
+    assert.strictEqual(got.json.name, 'たろう');
+    assert.strictEqual(r.pending[0].clientId, 'safari-cid');
+    assert.ok(r.guests['safari-cid'] && !r.guests['line-cid'], 'Spotify連携が移っていない');
+    assert.strictEqual((await call('GET', '/api/me', {}, { clientId: 'line-cid' })).json.connected, false);
+    // 名前は外のブラウザのもの。LINEの中の古いIDでは使えない
+    assert.strictEqual((await call('POST', '/api/name', { name: 'たろう', clientId: 'safari-cid' })).status, 200);
+    assert.strictEqual((await call('POST', '/api/name', { name: 'たろう', clientId: 'line-cid' })).status, 409);
+    // 自分の曲の取り消しは、新しいIDでだけできる
+    const id = r.pending[0].id;
+    assert.strictEqual((await call('DELETE', `/api/queue/${id}`, { clientId: 'line-cid' })).status, 403);
+    assert.strictEqual((await call('DELETE', `/api/queue/${id}`, { clientId: 'safari-cid' })).status, 200);
+  });
+
+  await test('引き継ぎの合図は1回だけ・10分だけ使える', async () => {
+    const { call, advance } = handoffRoom();
+    await call('POST', '/api/name', { name: 'はな', clientId: 'line-cid' });
+    const t1 = (await call('POST', '/api/handoff', { clientId: 'line-cid' })).json.token;
+    assert.strictEqual((await call('POST', '/api/handoff/claim', { token: t1, clientId: 'safari-1' })).status, 200);
+    assert.strictEqual((await call('POST', '/api/handoff/claim', { token: t1, clientId: 'safari-2' })).status, 410, '2回使えてしまう');
+    const t2 = (await call('POST', '/api/handoff', { clientId: 'safari-1' })).json.token;
+    advance(11 * 60 * 1000);
+    assert.strictEqual((await call('POST', '/api/handoff/claim', { token: t2, clientId: 'safari-3' })).status, 410, '期限切れでも使えてしまう');
+    assert.strictEqual((await call('POST', '/api/handoff/claim', { token: 'x'.repeat(32), clientId: 'safari-4' })).status, 410);
+  });
+
+  await test('誰かが自分の合図入りのリンクを配っても、開いた人のIDやSpotify連携は横から使えない', async () => {
+    const { r, call } = handoffRoom();
+    await call('POST', '/api/name', { name: 'いたずら', clientId: 'evil-cid' });
+    const t = (await call('POST', '/api/handoff', { clientId: 'evil-cid' })).json.token;
+    // 何も知らない人が、そのリンクを初めてのブラウザで開いた
+    await call('POST', '/api/handoff/claim', { token: t, clientId: 'victim-cid' });
+    // そのあと、開いた人が自分のSpotifyを連携した
+    r.guests['victim-cid'] = { access_token: 'victim-token', name: 'Victim', id: 'victim' };
+    // リンクを配った人のIDでは、開いた人の連携を使えない(古いIDは空になっている)
+    assert.strictEqual((await call('GET', '/api/me', {}, { clientId: 'evil-cid' })).json.connected, false);
+    assert.strictEqual((await call('GET', '/api/my/liked', {}, { clientId: 'evil-cid' })).status >= 400, true);
+    assert.ok(!Object.values(r.handoffs).some((h) => h.cid === 'victim-cid'), '開いた人のIDが合図として残っている');
+  });
+
   console.log('友だちが大勢で同時に使ったとき(Spotifyへのアクセス量)');
 
   /**

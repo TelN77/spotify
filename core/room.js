@@ -46,6 +46,9 @@ const MAX_PENDING_PER_USER = 30;
 const MAX_PENDING_TOTAL = 200;
 /** OAuthの state の有効期限 */
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+/** LINEの中→外のブラウザへの引き継ぎの合図の有効期限と、覚えておく最大数 */
+const HANDOFF_TTL_MS = 10 * 60 * 1000;
+const MAX_HANDOFFS = 50;
 /**
  * 名前の重複チェックの対象期間。この間に使われていない名前は、他の端末の人が使える
  * (前回のパーティーの名前で、今日の人が登録できなくなるのを防ぐ)
@@ -115,7 +118,7 @@ const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
 const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-20.1';
+const APP_VERSION = '2026-12-23.1';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -428,6 +431,7 @@ class JamRoom {
     this.history = []; // 再生履歴(新しい順、最大30)
     this.fallback = null; // { id, name, image, tracks, pointer }
     this.oauthStates = {}; // state → { role, clientId, redirectUri, ts }
+    this.handoffs = {}; // LINEの中→外のブラウザへの引き継ぎ: 合図(1回だけ使える) → { cid, at }
     this.members = {}; // 名前の登録 ownerKey(端末) → { name, at }(同じ名前を別の人が使えないように)
     /** Dashboardへの登録のお願い ownerKey(端末) → { email, name, at }(メールアドレスはホストの端末にだけ見せる) */
     this.regRequests = {};
@@ -522,6 +526,7 @@ class JamRoom {
         history: this.history,
       },
       oauthStates: this.oauthStates,
+      handoffs: this.handoffs,
       members: this.members,
       regRequests: this.regRequests,
       removedMembers: this.removedMembers,
@@ -556,6 +561,7 @@ class JamRoom {
     this.userLastPlayedAt = q.userLastPlayedAt || {};
     this.history = Array.isArray(q.history) ? q.history : [];
     this.oauthStates = snap.oauthStates || {};
+    this.handoffs = snap.handoffs && typeof snap.handoffs === 'object' ? snap.handoffs : {};
     this.members = snap.members && typeof snap.members === 'object' ? snap.members : {};
     this.regRequests = snap.regRequests && typeof snap.regRequests === 'object' ? snap.regRequests : {};
     this.removedMembers = snap.removedMembers && typeof snap.removedMembers === 'object' ? snap.removedMembers : {};
@@ -569,6 +575,9 @@ class JamRoom {
     const now = this.now();
     for (const [k, v] of Object.entries(this.oauthStates)) {
       if (!v || now - v.ts > OAUTH_STATE_TTL_MS) delete this.oauthStates[k];
+    }
+    for (const [k, v] of Object.entries(this.handoffs)) {
+      if (!v || now - v.at > HANDOFF_TTL_MS) delete this.handoffs[k];
     }
   }
 
@@ -1649,6 +1658,8 @@ class JamRoom {
       if (path === '/api/search' && method === 'GET') return await this.search(query);
       if (path === '/api/me' && method === 'GET') return this.guestStatus(query);
       if (path === '/api/name' && method === 'POST') return this.setName(body);
+      if (path === '/api/handoff' && method === 'POST') return this.createHandoff(body);
+      if (path === '/api/handoff/claim' && method === 'POST') return this.claimHandoff(body);
       if (path === '/api/me/disconnect' && method === 'POST') return this.guestDisconnect(body);
       if (path === '/api/my/liked' && method === 'GET') return await this.guestLiked(query);
       if (path === '/api/my/playlists' && method === 'GET') return await this.guestPlaylists(query);
@@ -2272,6 +2283,63 @@ class JamRoom {
         .slice(0, keys.length - MAX_MEMBERS)
         .forEach((k) => delete this.members[k]);
     }
+  }
+
+  /**
+   * LINEの中から外のブラウザへ移るときの合図を作る。
+   * 端末のID(本人だけが知っている秘密)そのものはURLに入れない。入れると、誰かが自分のIDを入れたリンクを配って、
+   * 開いた人にそのIDを使わせ、その人のSpotify連携などを横から使えてしまうため
+   */
+  createHandoff(body) {
+    const cid = String(body.clientId || '').slice(0, 100);
+    if (!cid) return json({ error: 'clientId がありません' }, 400);
+    this.pruneOauthStates();
+    const keys = Object.keys(this.handoffs);
+    if (keys.length >= MAX_HANDOFFS) keys.slice(0, keys.length - MAX_HANDOFFS + 1).forEach((k) => delete this.handoffs[k]);
+    const token = crypto.randomUUID().replace(/-/g, '');
+    this.handoffs[token] = { cid, at: this.now() };
+    this.persist();
+    return json({ ok: true, token });
+  }
+
+  /**
+   * 外のブラウザで合図を受け取る。LINEの中で使っていた名前・リクエスト・連携などを、このブラウザの新しいIDへ移す。
+   * 古いIDは使えなくなるので、合図入りのリンクを他人に開かせても、作った人が相手のIDを知ることはない
+   */
+  claimHandoff(body) {
+    const token = String(body.token || '');
+    const cid = String(body.clientId || '').slice(0, 100);
+    this.pruneOauthStates();
+    const h = Object.prototype.hasOwnProperty.call(this.handoffs, token) ? this.handoffs[token] : null;
+    if (!h || !cid) return json({ error: '引き継ぎの期限が切れました。名前を入れ直してください' }, 410);
+    delete this.handoffs[token]; // 1回だけ
+    if (h.cid !== cid) this.moveDevice(h.cid, cid);
+    this.persist();
+    const m = this.members[ownerKey(cid)];
+    return json({ ok: true, name: (m && m.name) || null });
+  }
+
+  /** 端末のIDを付け替える(名前・リクエスト・再生の記録・Spotify連携・ホストの端末の印など、IDで覚えているものを全部) */
+  moveDevice(oldCid, newCid) {
+    const oldKey = ownerKey(oldCid);
+    const newKey = ownerKey(newCid);
+    const move = (obj, from, to) => {
+      if (obj && Object.prototype.hasOwnProperty.call(obj, from)) {
+        obj[to] = obj[from];
+        delete obj[from];
+      }
+    };
+    move(this.guests, oldCid, newCid);
+    move(this.members, oldKey, newKey);
+    move(this.regRequests, oldKey, newKey);
+    move(this.removedMembers, oldKey, newKey);
+    move(this.userLastPlayedAt, 'd:' + oldKey, 'd:' + newKey);
+    if (this.lastPlayedBy === 'd:' + oldKey) this.lastPlayedBy = 'd:' + newKey;
+    for (const d of this.hostDevices) if (d && d.key === oldKey) d.key = newKey;
+    for (const t of [...this.pending, this.queuedTrack, ...this.history]) if (t && t.clientId === oldCid) t.clientId = newCid;
+    for (const st of Object.values(this.oauthStates)) if (st && st.clientId === oldCid) st.clientId = newCid;
+    this.log.log('[handoff] 外のブラウザへ引き継ぎました');
+    this.onChange();
   }
 
   setName(body) {

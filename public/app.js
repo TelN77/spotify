@@ -15,22 +15,23 @@ function newClientId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 /**
- * LINEの中から「外のブラウザで開く」で来たとき、LINEの中で使っていた名前・合言葉・端末のIDを引き継ぐ
+ * LINEの中から「外のブラウザで開く」で来たときの引き継ぎの合図(1回だけ・10分だけ使える)。
+ * 合図をサーバーに渡すと、LINEの中で使っていた名前・リクエストなどがこのブラウザへ移る
  * (引き継がないと、自分の名前が「別のスマホで使われています」になってしまう)。
- * URLの # 以降はサーバーに送られない。読んだらすぐURLから消す
+ * 端末のIDそのものはURLに入れない。URLの # 以降はサーバーに送られない。読んだらすぐURLから消す
  */
-(() => {
+const handoffToken = (() => {
   const m = location.hash.match(/^#handoff=(.+)$/);
-  if (!m) return;
+  if (!m) return '';
+  let token = '';
   try {
     const h = JSON.parse(decodeURIComponent(m[1]));
-    // このブラウザでまだ名前を決めていないときだけ引き継ぐ(決めてあれば、そちらを優先)
-    const fresh = !localStorage.getItem('jam.name');
-    if (fresh && typeof h.cid === 'string' && /^[0-9a-f-]{32,36}$/i.test(h.cid)) localStorage.setItem('jam.clientId', h.cid);
-    if (fresh && typeof h.name === 'string' && h.name) localStorage.setItem('jam.name', h.name.slice(0, 40));
     if (!localStorage.getItem('jam.code') && typeof h.code === 'string' && h.code) localStorage.setItem('jam.code', h.code.slice(0, 200));
+    // このブラウザでまだ名前を決めていないときだけ引き継ぐ(決めてあれば、そちらを優先)
+    if (!localStorage.getItem('jam.name') && typeof h.t === 'string' && /^[0-9a-f]{32}$/.test(h.t)) token = h.t;
   } catch { /* 読めなければ、合言葉と名前を入れ直してもらう */ }
   history.replaceState(null, '', location.pathname);
+  return token;
 })();
 const clientId = localStorage.getItem('jam.clientId') || newClientId();
 localStorage.setItem('jam.clientId', clientId);
@@ -66,17 +67,26 @@ function esc(s) {
 // ---------------------------------------------------------------------------
 
 const inLine = / Line\/\d/.test(navigator.userAgent);
-/** 外のブラウザ(Safari・Chrome)で開き直すURL。名前・合言葉・端末のIDは # の後ろに入れて引き継ぐ */
-function externalUrl() {
-  const h = encodeURIComponent(JSON.stringify({ cid: clientId, name: myName, code: accessCode }));
+/** 外のブラウザ(Safari・Chrome)で開き直すURL。合言葉と引き継ぎの合図は # の後ろに入れる */
+function externalUrl(token) {
+  const h = encodeURIComponent(JSON.stringify(token ? { t: token, code: accessCode } : { code: accessCode }));
   return `${location.origin}/?openExternalBrowser=1#handoff=${h}`;
 }
 document.addEventListener(
   'click',
-  (e) => {
+  async (e) => {
     if (!e.target.closest('[data-open-external]')) return;
     e.preventDefault();
-    location.href = externalUrl();
+    let token = '';
+    try {
+      const r = await jsonFetch('/api/handoff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId }),
+      });
+      token = typeof r.token === 'string' ? r.token : '';
+    } catch { /* 合図が作れなくても開く(外のブラウザで名前を入れ直してもらう) */ }
+    location.href = externalUrl(token);
   },
   true
 );
@@ -307,15 +317,36 @@ function handleRemoved() {
 /** ホスト画面を表示中か(同じページを #host で切り替える) */
 const isHostView = () => location.hash === '#host';
 
-if (!myName) {
-  // ホスト画面は見るだけなので名前は聞かない(みんなの画面に移ったときに聞く)
-  if (!isHostView()) showNameModal();
-} else {
-  // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
-  registerName(myName).then((error) => {
-    if (error) showNameModal(error);
-  });
+/** LINEの中から来たときは、まず引き継ぎの合図をサーバーに渡して、LINEの中で使っていた名前を受け取る */
+let handoffPending = !!handoffToken; // 受け取るまでは名前を聞かない
+async function claimHandoff() {
+  if (!handoffToken) return;
+  try {
+    const r = await jsonFetch('/api/handoff/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: handoffToken, clientId }),
+    });
+    if (typeof r.name === 'string' && r.name) {
+      myName = r.name.slice(0, 40);
+      localStorage.setItem('jam.name', myName);
+    }
+  } catch { /* 期限切れなど。名前を入れ直してもらう */ }
+  handoffPending = false;
 }
+
+claimHandoff().then(() => {
+  if (!myName) {
+    // ホスト画面は見るだけなので名前は聞かない(みんなの画面に移ったときに聞く)
+    if (!isHostView()) showNameModal();
+  } else {
+    // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
+    registerName(myName).then((error) => {
+      if (error) showNameModal(error);
+    });
+  }
+  renderMe();
+});
 renderMe();
 
 // ---------------------------------------------------------------------------
@@ -1457,7 +1488,7 @@ function applyView() {
   $('app-title').textContent = host ? '⚙️ ホスト画面' : '🎵 Jam Queue Manager';
   document.title = host ? 'ホスト画面 - Jam Queue Manager' : 'Jam Queue Manager';
   if (host) loadMembers();
-  else if (!myName) showNameModal();
+  else if (!myName && !handoffPending) showNameModal();
   if (state) render();
 }
 window.addEventListener('hashchange', () => {
