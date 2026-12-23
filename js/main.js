@@ -254,7 +254,7 @@ function showShuffleResult() {
   el.innerHTML = `
     ✅ シャッフル完了(${state.managed.length}アルバム)。Spotifyでプレイリストを開いて再生してください:
     <a href="spotify:playlist:${esc(id)}">Spotifyアプリで開く</a> /
-    <a href="https://open.spotify.com/playlist/${esc(id)}" target="_blank" rel="noopener">ブラウザで開く</a>`;
+    <a href="https://open.spotify.com/playlist/${esc(id)}" target="_blank" rel="noopener noreferrer">ブラウザで開く</a>`;
 }
 
 // ---------- 初期化 ----------

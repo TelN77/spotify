@@ -4,6 +4,9 @@
 import { getAccessToken, refreshAccessToken, AuthError } from './auth.js';
 
 const BASE = 'https://api.spotify.com/v1';
+// アクセストークンを載せてよい唯一の宛先。ページングの next など
+// レスポンス由来のURLをそのまま叩くため、宛先は必ず検証する。
+const API_ORIGIN = 'https://api.spotify.com';
 
 export class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -13,6 +16,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function apiFetch(path, options = {}, _authRetried = false) {
   const url = path.startsWith('http') ? path : BASE + path;
+  // Authorization ヘッダを付ける前に宛先を確認し、APIホスト以外へは送らない
+  let origin;
+  try { origin = new URL(url).origin; } catch { origin = null; }
+  if (origin !== API_ORIGIN) {
+    throw new ApiError(0, `想定外の宛先へのリクエストを中止しました: ${url}`);
+  }
   const token = await getAccessToken();
   const headers = { Authorization: `Bearer ${token}`, ...(options.headers || {}) };
   if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';

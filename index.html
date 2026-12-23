@@ -4,6 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
+  <!-- XSSが混入した場合の被害を抑える。トークンをlocalStorageに置くため、
+       外部への通信先・スクリプト読み込み元を明示的に限定する。
+       (frame-ancestors はmetaでは無効。GitHub Pagesではヘッダを設定できない) -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com; connect-src https://api.spotify.com https://accounts.spotify.com; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
   <title>Album Shuffle — アルバム単位シャッフル</title>
   <link rel="stylesheet" href="css/style.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔀</text></svg>">
@@ -24,7 +29,7 @@
     <h2>初期設定 — Client ID の取得</h2>
     <p>初回のみ、Spotify側にこのアプリを登録して <strong>Client ID</strong> を取得します(3分ほど)。</p>
     <ol class="steps">
-      <li><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> を開き、普段のSpotifyアカウントでログイン</li>
+      <li><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify Developer Dashboard</a> を開き、普段のSpotifyアカウントでログイン</li>
       <li><strong>Create app</strong> を押す(App name / Description は自由。例: Album Shuffle)</li>
       <li><strong>Redirect URIs</strong> に下のURLを<strong>1文字も変えずに</strong>(末尾の <code>/</code> も含めて)貼り付けて <strong>Add</strong>
         <div class="copy-row">
