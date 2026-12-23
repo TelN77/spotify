@@ -55,6 +55,9 @@ export function setWaitListener(fn) { onWait = fn; }
 // path は "/me" のような相対パス、または next に入っている完全な URL
 export async function apiFetch(path, { method = 'GET', body } = {}) {
   const url = path.startsWith('http') ? path : BASE + path;
+  // アクセストークンを付けて送るのは Spotify Web API だけ。応答の next などに
+  // 想定外のURLが入っていても、他のホストへトークンを送らない。
+  if (!url.startsWith(BASE + '/')) throw new ApiError(0, `想定外の送信先のため中止しました: ${new URL(url).host}`);
   let authRetried = false;
   let rateRetries = 0;
 

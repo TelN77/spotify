@@ -77,6 +77,13 @@ function toast(msg, ms = 4000) {
   toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
 }
 
+// API から受け取ったリンクは、Spotify の公式ページ(https://open.spotify.com/…)のときだけ使う。
+// それ以外(想定外の値)は ID から組み立てたURLに置き換える(javascript: などを href に入れないため)。
+function spotifyUrl(url, fallbackPath) {
+  if (typeof url === 'string' && /^https:\/\/open\.spotify\.com\//.test(url)) return url;
+  return `https://open.spotify.com/${encodeURI(fallbackPath)}`;
+}
+
 const fmtDuration = (ms) => {
   const s = Math.round(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -195,7 +202,8 @@ $('btn-logout').addEventListener('click', () => {
   state.playlists = null;
   show('login-error', false);
   showScreen('login');
-  toast('ログアウトしました(保存していたトークンを削除しました)');
+  // この端末のトークンは消えるが、Spotify 側の許可は残る(取り消す API が無いため)。完全に無効にする方法を案内する
+  toast('ログアウトしました(この端末のトークンを削除)。Spotify 側の許可も取り消すには spotify.com/account/apps で「アクセス権を削除」してください', 10000);
 });
 
 // ---------------------------------------------------------------------------
@@ -253,7 +261,7 @@ function renderCandidates(artists) {
             : el('div', { className: 'candidate-img' }),
         el('div', {},
           el('div', { className: 'candidate-name' }, a.name),
-          el('a', { href: a.external_urls?.spotify, target: '_blank', rel: 'noopener', className: 'candidate-meta' }, 'Spotify で開く'),
+          el('a', { href: spotifyUrl(a.external_urls?.spotify, `artist/${a.id}`), target: '_blank', rel: 'noopener', className: 'candidate-meta' }, 'Spotify で開く'),
         ),
       ),
       preview,
@@ -276,7 +284,7 @@ function selectArtist(a) {
     img ? el('img', { src: img, alt: '' }) : el('div', { className: 'candidate-img' }),
     el('div', { className: 'grow' },
       el('div', { className: 'candidate-name' }, a.name),
-      el('a', { href: a.external_urls?.spotify, target: '_blank', rel: 'noopener', className: 'candidate-meta' }, 'Spotify で開く'),
+      el('a', { href: spotifyUrl(a.external_urls?.spotify, `artist/${a.id}`), target: '_blank', rel: 'noopener', className: 'candidate-meta' }, 'Spotify で開く'),
     ),
     el('button', {
       type: 'button', className: 'btn btn-ghost btn-small',
@@ -490,7 +498,7 @@ function showResult(nodes, isError = false) {
 }
 
 function playlistLink(p, text = 'Spotify で開く') {
-  return el('a', { href: p.external_urls?.spotify || `https://open.spotify.com/playlist/${p.id}`, target: '_blank', rel: 'noopener' }, text);
+  return el('a', { href: spotifyUrl(p.external_urls?.spotify, `playlist/${p.id}`), target: '_blank', rel: 'noopener' }, text);
 }
 
 async function runNew() {
@@ -567,4 +575,10 @@ async function runExisting() {
   }
 }
 
-init();
+// クリックジャッキング対策: 他のサイトの枠(iframe)の中で開かれたら、画面を出さずに止める。
+// (GitHub Pages ではレスポンスヘッダを設定できず、<meta> の CSP では frame-ancestors が効かないため)
+if (window.top !== window.self) {
+  document.body.replaceChildren(el('p', { className: 'note' }, 'このページは直接開いてください。'));
+} else {
+  init();
+}

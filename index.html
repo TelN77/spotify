@@ -4,6 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
+  <!--
+    Content-Security-Policy: このページで読み込み・通信できる先を限定する。
+      script / style は自サイトのファイルのみ(インラインスクリプト不可)
+      通信は Spotify の API と認証サーバーのみ
+      画像は Spotify の画像配信サーバーのみ
+  -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://i.scdn.co https://*.scdn.co https://*.spotifycdn.com; connect-src https://api.spotify.com https://accounts.spotify.com; base-uri 'self'; form-action 'self'; object-src 'none'">
   <title>Album Shuffle — アルバム単位シャッフル</title>
   <link rel="stylesheet" href="css/style.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔀</text></svg>">
