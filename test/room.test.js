@@ -979,6 +979,14 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     let before = null;
     let changedAt = 0;
     const plays = [];
+    const sleepy = { on: false }; // 長く止めて、流している端末が見えなくなった状態
+    // 一時停止した時刻(再生中は null)。stateLag の間は、止める・再生する・頭出しの前の状態を答える
+    let pausedAt = null;
+    let old = null;
+    const change = (fn) => {
+      old = { until: clock + (opts.stateLag || 0), playing: pausedAt === null, start: cur.start };
+      fn();
+    };
     let n = 0;
     const tr = (uri, name = uri.slice(-6)) => ({ id: uri.split(':')[2], uri, name, artists: [{ name: 'a' }], duration_ms: DUR, album: { images: [] } });
     const page = (prefix, count) => ({ items: Array.from({ length: count }, (_, i) => ({ track: tr(`spotify:track:${prefix}${String(i).padStart(16 - prefix.length, '0')}`) })), next: null, total: count });
@@ -993,6 +1001,10 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
         if (custom) return custom;
         // frozen: 一時停止中(曲が進まない)
         if (opts.frozen && opts.frozen()) cur.start = clock - Math.min(clock - cur.start, 5000);
+        if (pausedAt !== null && clock > pausedAt) {
+          cur.start += clock - pausedAt;
+          pausedAt = clock;
+        }
         while (clock - cur.start >= DUR) {
           const next = queue.shift() || `spotify:track:F${String(++n).padStart(15, '0')}`;
           cur = { uri: next, start: cur.start + DUR };
@@ -1002,9 +1014,17 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
           const q = u.searchParams.get('q');
           return ok({ tracks: { items: [tr(`spotify:track:S${String(Math.abs([...q].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % 1e9).padStart(15, '0')}`, q)] } });
         }
+        if (sleepy.on && p.startsWith('/me/player')) {
+          if (u.searchParams.get('device_id') === 'd') sleepy.on = false;
+          else if (p === '/me/player' && method === 'GET') return new Response(null, { status: 204 });
+          else return err(404, 'Player command failed: No active device found');
+        }
         if (p === '/me/player') {
           const c = opts.lag && before && clock - changedAt < opts.lag ? before : cur;
-          return ok({ is_playing: true, progress_ms: clock - c.start, repeat_state: 'off', item: tr(c.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
+          if (old && clock < old.until && c === cur) {
+            return ok({ is_playing: old.playing, progress_ms: clock - old.start, repeat_state: 'off', item: tr(c.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
+          }
+          return ok({ is_playing: pausedAt === null, progress_ms: clock - c.start, repeat_state: 'off', item: tr(c.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
         }
         if (p === '/me/player/queue' && method === 'GET') return ok({ queue: queue.map((x) => tr(x)) });
         if (p === '/me/player/queue' && method === 'POST') {
@@ -1014,9 +1034,21 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
         if (p === '/me/player/play' && method === 'PUT') {
           const body = JSON.parse(o.body || '{}');
           if (body.uris && body.uris[0]) {
+            before = cur;
+            changedAt = clock;
             cur = { uri: body.uris[0], start: clock };
             plays.push(cur.uri);
-          }
+            pausedAt = null;
+          } else change(() => (pausedAt = null));
+          return ok();
+        }
+        if (p === '/me/player/pause' && method === 'PUT') {
+          if (pausedAt !== null) return err(403, 'Player command failed: Restriction violated');
+          change(() => (pausedAt = clock));
+          return ok();
+        }
+        if (p === '/me/player/seek' && method === 'PUT') {
+          change(() => (cur.start = clock - Number(u.searchParams.get('position_ms'))));
           return ok();
         }
         if (p === '/me/player/next' && method === 'POST') {
@@ -1036,7 +1068,7 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     });
     r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3 };
     const guest = (i) => ({ access_token: 'g' + i, refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3, name: 'g' + i, id: 'u' + i, scope: 'user-library-read user-library-modify playlist-read-private' });
-    return { r, calls, tick: (ms) => (clock += ms), now: () => clock, guest, queue, plays };
+    return { r, calls, tick: (ms) => (clock += ms), now: () => clock, guest, queue, plays, sleepy };
   };
   const spotifyCalls = (calls, re) => calls.filter((c) => re.test(c.call)).length;
 
@@ -1093,6 +1125,118 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual(r.queuedTrack.name, 'R1');
     assert.strictEqual(r.pending.length, 5);
     assert.strictEqual(r.history.length, 0);
+  });
+
+  const playerCall = (r, action) => r.handle(req({ method: 'POST', path: '/api/host/player', body: { action } }));
+  /** ms の間、実際と同じ間隔(1.2秒)で確認を続ける */
+  const watch = async (p, ms) => {
+    for (let t = 0; t < ms; t += 1200) {
+      p.tick(1200);
+      await p.r.pollTick();
+    }
+  };
+
+  await test('一時停止・再生ボタン: すぐ画面に出て、Spotifyの返事が遅れても元に戻らない', async () => {
+    const p = await skipParty({ stateLag: 2000 });
+    const { r } = p;
+    const shown = [];
+    r.onChange = () => shown.push(r.playback.isPlaying);
+    assert.strictEqual((await playerCall(r, 'pause')).status, 200);
+    assert.strictEqual(r.playback.isPlaying, false);
+    const pos = r.positionNow();
+    await watch(p, 60000);
+    assert.ok(!shown.includes(true), '止めたのに「再生中」に戻った');
+    assert.ok(Math.abs(r.positionNow() - pos) < 3000, '止めているのに再生位置が進んだ');
+    // Spotifyアプリ側ですでに止まっていても、エラーにしない
+    assert.strictEqual((await playerCall(r, 'pause')).status, 200);
+    shown.length = 0;
+    assert.strictEqual((await playerCall(r, 'resume')).status, 200);
+    await watch(p, 10000);
+    assert.ok(!shown.includes(false), '再生したのに「一時停止中」に戻った');
+    assert.strictEqual(p.plays.length, 0, '別の曲に切り替わった: ' + order(p.plays));
+    assert.strictEqual(r.queuedTrack.name, 'R1');
+  });
+
+  await test('長く止めて端末が見えなくなっても、再生ボタンで最後の端末から流し直せる', async () => {
+    const p = await skipParty({});
+    const { r } = p;
+    await playerCall(r, 'pause');
+    await watch(p, 5000);
+    p.sleepy.on = true;
+    await watch(p, 5000);
+    assert.strictEqual(r.playback.active, false);
+    assert.strictEqual(r.playback.canResume, true);
+    assert.strictEqual((await playerCall(r, 'resume')).status, 200);
+    await watch(p, 5000);
+    assert.strictEqual(r.playback.isPlaying, true);
+    assert.strictEqual(p.plays.length, 0);
+    assert.strictEqual(r.queuedTrack.name, 'R1');
+  });
+
+  await test('戻るボタン: 曲の途中なら頭から。終わり際に押しても、次の曲へ飛ばない', async () => {
+    const p = await skipParty({ stateLag: 2000 });
+    const { r } = p;
+    await p.skip();
+    await watch(p, 170000); // 180秒の曲の残り約10秒
+    assert.strictEqual(r.playback.track.uri, 'spotify:track:R100000000000000');
+    const res = await playerCall(r, 'back');
+    assert.strictEqual(res.json.restarted, true);
+    await watch(p, 20000);
+    assert.deepStrictEqual(order(p.plays), ['R1']);
+    assert.strictEqual(r.playback.track.uri, 'spotify:track:R100000000000000');
+    assert.ok(r.positionNow() < 25000);
+  });
+
+  await test('戻るボタン: 頭のほうなら前の曲へ。飛ばされた曲(リクエスト)は無くならず、あとで流れる', async () => {
+    for (const lag of [0, 1500]) {
+      const p = await skipParty({ lag });
+      const { r } = p;
+      await p.skip(); // R1
+      await watch(p, 5000);
+      await p.skip(); // R2(間違えて押した)
+      const res = await playerCall(r, 'back');
+      assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+      assert.strictEqual(res.json.name, 'R1');
+      assert.strictEqual(r.playback.track.name, 'R1');
+      assert.deepStrictEqual(r.history.map((t) => t.name), ['R1']);
+      assert.ok(r.pending.some((t) => t.name === 'R2'), 'R2 のリクエストが消えた');
+      await watch(p, 10000);
+      assert.deepStrictEqual(order(p.plays), ['R1', 'R2', 'R1'], '戻った曲が途中で切られた');
+      await watch(p, 8 * 180000);
+      // 投入済みだった R3 の次に、返した R2 が流れる。どの曲も1回ずつ
+      const names = r.history.map((t) => t.name).reverse();
+      assert.deepStrictEqual(names.slice(0, 5), ['R1', 'R3', 'R2', 'R4', 'R5'], `反映の遅れ${lag}`);
+      assert.deepStrictEqual(order(p.plays).filter((x) => x === 'R3' || x === 'R4'), [], '補正が起きた');
+    }
+  });
+
+  await test('戻るボタン: 続けて押すと、さらに前の曲へ。記録が無くなったら今の曲の頭へ', async () => {
+    const p = await skipParty({ lag: 1500 });
+    const { r } = p;
+    for (let i = 0; i < 3; i++) await p.skip();
+    assert.strictEqual((await playerCall(r, 'back')).json.name, 'R2');
+    assert.strictEqual((await playerCall(r, 'back')).json.name, 'R1');
+    assert.strictEqual((await playerCall(r, 'back')).json.restarted, true);
+    await watch(p, 5000);
+    assert.strictEqual(r.playback.track.uri, 'spotify:track:R100000000000000');
+    assert.deepStrictEqual(r.pending.map((t) => t.name).sort(), ['R2', 'R3', 'R4', 'R5']);
+  });
+
+  await test('再生中のボタンはホストだけ。連打してもSpotifyを呼びすぎない', async () => {
+    const p = await skipParty({});
+    p.r.hostCode = 'HOSTPW';
+    const denied = await playerCall(p.r, 'pause');
+    assert.strictEqual(denied.status, 403);
+    assert.strictEqual(p.r.playback.isPlaying, true);
+    p.r.hostCode = '';
+    assert.strictEqual((await playerCall(p.r, 'constructor')).status, 400);
+    const before = p.calls.length;
+    const res = await Promise.all(Array.from({ length: 100 }, (_, i) => (i % 3 ? p.skip() : playerCall(p.r, i % 2 ? 'resume' : 'pause'))));
+    assert.ok(p.calls.length - before <= 60, `${p.calls.length - before}回呼んだ`);
+    assert.strictEqual(res.filter((x) => x.status === 200).length, 12);
+    assert.ok(res.slice(12).every((x) => x.status === 503 && x.json.busy && x.json.retryMs > 0));
+    p.tick(31000); // 少し待てば、また押せる
+    assert.strictEqual((await p.skip()).status, 200);
   });
 
   await test('検索などの閲覧は30秒に25回まで。超えたら「混み合っています」と返し、再生の見張りは止めない', async () => {

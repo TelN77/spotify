@@ -116,6 +116,23 @@ h1 { font-size: 1.15rem; }
 }
 .progress-bar { height: 100%; width: 0%; background: var(--green); transition: width 1s linear; }
 
+/* 再生のボタン(戻る・一時停止/再生・次へ) */
+.np-controls { display: flex; justify-content: center; align-items: center; gap: 28px; margin-top: 14px; }
+.np-btn {
+  width: 48px; height: 48px; padding: 0; border: none; border-radius: 50%;
+  background: transparent; color: #c8c8c8; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.np-btn svg { width: 26px; height: 26px; fill: currentColor; }
+.np-btn:active { transform: scale(0.94); }
+.np-btn:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.np-btn:disabled { opacity: 0.45; cursor: default; }
+.np-main { width: 58px; height: 58px; background: #fff; color: #000; }
+.np-main svg { width: 30px; height: 30px; }
+.np-main .ico-play, .np-main.paused .ico-pause { display: none; }
+.np-main.paused .ico-play { display: inline; }
+
 /* 曲リスト */
 .track-list { list-style: none; }
 .track-list li {

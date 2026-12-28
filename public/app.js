@@ -841,6 +841,7 @@ function renderState() {
     np.innerHTML = '<div class="muted">再生中の曲はありません</div>';
     $('progress-wrap').classList.add('hidden');
   }
+  renderControls();
 
   // 次に再生。自分が追加した曲はこの一覧から直接 並べ替え / 取り消し できる
   const preview = $('preview');
@@ -908,7 +909,7 @@ setInterval(() => {
   const p = state.playback;
   let progress = p.progressMs;
   if (p.isPlaying) progress += Date.now() - p.fetchedAt;
-  const pct = Math.min(100, (progress / p.track.durationMs) * 100);
+  const pct = p.track.durationMs ? Math.min(100, (progress / p.track.durationMs) * 100) : 0;
   $('progress-bar').style.width = pct + '%';
 }, 1000);
 
@@ -1478,6 +1479,48 @@ $('clear-requests-btn').addEventListener('click', async () => {
   }
 });
 
+// ---- 「再生中」の欄のボタン(戻る・一時停止/再生・次へ) ----
+
+/** 操作の途中か(終わるまで、ボタンを押せないようにする) */
+let controlBusy = false;
+/** ホストの端末(ホスト画面を開いているか、ホスト用の合言葉を覚えている)にだけ出す */
+function renderControls() {
+  const p = state && state.playback;
+  // 長く止めて端末が見えなくなったときも、▶ だけは残す(最後に流していた端末で再生し直す)
+  const usable = !!(p && (p.active || p.canResume));
+  $('np-controls').classList.toggle('hidden', !(usable && state.authorized && (isHostView() || hostCode)));
+  const playing = !!(p && p.isPlaying);
+  const main = $('np-toggle');
+  main.classList.toggle('paused', !playing);
+  main.title = playing ? '一時停止' : '再生';
+  main.setAttribute('aria-label', main.title);
+  const locked = controlBusy || rateLimitUntil > Date.now();
+  main.disabled = locked;
+  $('np-back').disabled = $('np-next').disabled = locked || !(p && p.active);
+}
+async function pressControl(url, body) {
+  if (controlBusy) return;
+  controlBusy = true;
+  renderControls();
+  try {
+    await jsonFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    controlBusy = false;
+    renderControls();
+  }
+}
+$('np-back').addEventListener('click', () => pressControl('/api/host/player', { action: 'back' }));
+$('np-next').addEventListener('click', () => pressControl('/api/skip'));
+$('np-toggle').addEventListener('click', () =>
+  pressControl('/api/host/player', { action: state && state.playback && state.playback.isPlaying ? 'pause' : 'resume' })
+);
+
 $('skip-btn').addEventListener('click', async () => {
   if (!confirm('再生中の曲をスキップしますか？')) return;
   try {
@@ -1751,6 +1794,7 @@ $('forget-host-code').addEventListener('click', (e) => {
   e.preventDefault();
   if (!confirm('この端末に覚えているホスト用の合言葉を消しますか？（次にホスト画面を開くとき、また入力が必要になります）')) return;
   forgetHostCode();
+  renderControls();
   location.hash = '';
 });
 

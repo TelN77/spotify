@@ -18,8 +18,10 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const FAKE_PORT = 9719;
-const WORKER_PORT = 8799;
+/** 複数のテストを同時に流すとき用(ポートが重ならないようにずらす) */
+const PORT_OFFSET = Number(process.env.TEST_PORT_OFFSET || 0);
+const FAKE_PORT = 9719 + PORT_OFFSET;
+const WORKER_PORT = 8799 + PORT_OFFSET;
 const CODE = 'test-code';
 /** ホスト用の合言葉(テスト用の偽物) */
 const HOST_CODE = 'test-host-code';
@@ -50,10 +52,18 @@ const player = {
   noDevice: false,
   /** true: 今の曲のまま進めない(画面の確認をゆっくりしたいテスト用) */
   hold: false,
+  /** 一時停止した時刻(再生中は 0) */
+  pausedAt: 0,
   trace: [],
 };
 
 function advance() {
+  if (player.pausedAt) {
+    // 止まっている間は、再生位置もそのまま
+    player.current.startedAt += Date.now() - player.pausedAt;
+    player.pausedAt = Date.now();
+    return;
+  }
   if (player.noDevice || player.hold) return; // 流している端末が無い間(と hold 中)は曲も進まない
   // 曲が終わっていたらキューの先頭へ進める(キューが空なら最後の曲で停止)
   while (Date.now() - player.current.startedAt >= TRACK_MS) {
@@ -70,6 +80,7 @@ function advance() {
 
 function playTrack(uri) {
   player.current = { uri, startedAt: Date.now() };
+  player.pausedAt = 0;
   player.playLog.push(uri);
 }
 
@@ -136,12 +147,12 @@ const fake = http.createServer((req, res) => {
     }
     if (p === '/v1/me/player' && req.method === 'GET') {
       const c = player.current;
-      const playing = !c.stoppedAt;
+      const playing = !c.stoppedAt && !player.pausedAt;
       return send(200, {
         is_playing: playing,
-        progress_ms: playing ? (player.hold ? 1000 : Date.now() - c.startedAt) : TRACK_MS,
+        progress_ms: c.stoppedAt ? TRACK_MS : player.hold ? 1000 : Date.now() - c.startedAt,
         repeat_state: player.repeat,
-        device: { name: 'FakeSpeaker' },
+        device: { id: 'fake-speaker', name: 'FakeSpeaker' },
         item: trackObj(c.uri),
       });
     }
@@ -173,7 +184,16 @@ const fake = http.createServer((req, res) => {
         // 「プレイリストのN曲目から再生」(ローカルファイルを流す唯一の方法)
         player.contextPlays.push(PLAYLIST[j.offset.position]);
         playTrack(PLAYLIST[j.offset.position]);
-      }
+      } else player.pausedAt = 0; // 止めたところから再生
+      return send(204);
+    }
+    if (p === '/v1/me/player/pause') {
+      if (player.pausedAt) return send(403, { error: { status: 403, message: 'Player command failed: Restriction violated', reason: 'UNKNOWN' } });
+      player.pausedAt = Date.now();
+      return send(204);
+    }
+    if (p === '/v1/me/player/seek') {
+      player.current.startedAt = Date.now() - Number(url.searchParams.get('position_ms'));
       return send(204);
     }
     if (p === '/v1/me/player/repeat') {
@@ -567,6 +587,32 @@ async function main() {
 
     await step('Spotifyのキューには常に次の1曲だけが載っている', async () => {
       assert.ok(player.queue.length <= 1, 'キューの曲数: ' + player.queue.length);
+    });
+
+    await step('「再生中」のボタンで、止める・再生する・次へ・戻る(ホストだけ)', async () => {
+      const press = (f, action) =>
+        action === 'next' ? f('/api/skip', { method: 'POST', body: '{}' }) : f('/api/host/player', { method: 'POST', body: JSON.stringify({ action }) });
+      const playback = async () => (await (await api('/api/state')).json()).playback;
+      assert.strictEqual((await press(api, 'pause')).status, 403, 'みんな用の合言葉で止められてしまう');
+      assert.strictEqual((await press(hostApi, 'pause')).status, 200);
+      assert.ok(player.pausedAt, 'Spotifyが止まっていない');
+      assert.strictEqual((await playback()).isPlaying, false);
+      const held = player.current.uri;
+      await sleep(TRACK_MS + 1000);
+      assert.strictEqual(player.current.uri, held, '止めている間に曲が進んだ');
+      assert.strictEqual((await press(hostApi, 'resume')).status, 200);
+      assert.strictEqual((await playback()).isPlaying, true);
+      assert.strictEqual(player.current.uri, held, '再生し直したら別の曲になった');
+      // 次へ → すぐ戻る: 元の曲に戻る
+      await press(hostApi, 'next');
+      const first = player.current.uri;
+      await press(hostApi, 'next');
+      assert.notStrictEqual(player.current.uri, first);
+      const back = await press(hostApi, 'back');
+      assert.strictEqual(back.status, 200, JSON.stringify(await back.json()));
+      assert.strictEqual(player.current.uri, first, '前の曲に戻らない');
+      await sleep(2500);
+      assert.strictEqual(player.current.uri, first, '戻った曲がすぐ切られた');
     });
 
     // 再起動しても状態(ログイン・履歴)が残ることを確認する

@@ -49,6 +49,13 @@ const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 /** スキップした後、Spotifyの返事がまだ前の曲のままでも「反映待ち」とみなす時間と、その間に確かめ直す間隔 */
 const SKIP_SETTLE_MS = 6000;
 const SKIP_RECHECK_MS = 1200;
+/** 「戻る」: 曲の頭からこの時間までなら前の曲へ、過ぎていれば今の曲の頭へ戻す(一般的な音楽アプリと同じ) */
+const BACK_RESTART_MS = 3000;
+/**
+ * 「再生中」のボタン(スキップ・戻る・一時停止/再生)を続けて押せる回数(CALL_WINDOW_MS の間に)。
+ * 1回でSpotifyを2〜5回呼ぶので、連打で「アクセスが多すぎる」と止められないようにする
+ */
+const CONTROLS_PER_WINDOW = 12;
 /** LINEの中→外のブラウザへの引き継ぎの合図の有効期限と、覚えておく最大数 */
 const HANDOFF_TTL_MS = 10 * 60 * 1000;
 const MAX_HANDOFFS = 50;
@@ -121,7 +128,7 @@ const REMOVED_NOTICE_MS = 24 * 3600 * 1000;
 const REMOVED_MSG = 'ホストが参加者一覧からあなたを外しました。続けて使うには、名前を入れ直してください';
 const EMAIL_RE = /^[^\s@<>"']{1,64}@[^\s@<>"']{1,190}\.[^\s@<>"']{2,}$/;
 /** 画面の一番下に表示する版。どの版が動いているかの確認用(更新のたびに変える) */
-const APP_VERSION = '2026-12-28.1';
+const APP_VERSION = '2026-12-28.2';
 
 // ---------------------------------------------------------------------------
 // 純粋関数(テストしやすいよう単体で公開する)
@@ -493,8 +500,13 @@ class JamRoom {
     this.pollBusy = false;
     this.pollAgain = false;
     this.busyRun = Promise.resolve(); // 実行中の確認・スキップが終わるのを待つためのもの
-    this.skipChain = Promise.resolve(); // スキップの連打を1つずつ順番に行うためのもの
+    this.controlChain = Promise.resolve(); // スキップ・戻る・一時停止の連打を1つずつ順番に行うためのもの
     this.skipSettle = null; // スキップがSpotifyの返事に反映されるのを待っている間 { uri, stale, until }
+    this.controlLog = []; // ボタン操作の時刻(連打の制限用)
+    this.playSettle = null; // 一時停止・再生が反映されるのを待っている間 { want, until }
+    this.seekSettle = null; // 曲の頭出しが反映されるのを待っている間 { at, until }
+    this.nowItemId = null; // 今流れている曲の、履歴の先頭の記録(アプリが流した曲でなければ null)
+    this.lastDeviceId = null; // 最後に音楽を流していた端末(一時停止のあと再生し直すときに使う)
     /** 再生の確認の途中でホストの連携が解除された(確認が終わったら再生状態を消し直す) */
     this.disconnectedDuringPoll = false;
     /** アプリを開いている端末 ownerKey → { open: ライブ配信の接続数, lastSeen: 最後のアクセス時刻 } */
@@ -1294,6 +1306,7 @@ class JamRoom {
     }
     this.history.unshift({ ...qt, playedAt: this.now() });
     this.history = this.history.slice(0, 30);
+    this.nowItemId = qt.id;
     this.queuedTrack = null;
     this.persist();
   }
@@ -1345,6 +1358,7 @@ class JamRoom {
     // キューの曲は、流れていた曲の次に流れる。空白の間に流れ終わったとみなす(もう一度は流さない)
     this.log.log('[player] 確認できなかった間に流れ終わったとみなします:', qt.name);
     this.markQueuedAsPlayed();
+    this.nowItemId = null; // 今流れているのは、その後の別の曲
   }
 
   /** 交代の記録が増え続けないよう、古いものから捨てる */
@@ -1365,13 +1379,15 @@ class JamRoom {
       const st = await this.api('/me/player?additional_types=track');
       this.pollErr = null;
       if (!st || !st.item) {
-        this.playback = { active: false };
+        // 長く止めていると、Spotifyは「流している端末は無い」と答えるようになる。最後の端末で再生し直せるようにしておく
+        this.playback = { active: false, canResume: !!this.lastDeviceId };
         this.onChange();
         return;
       }
       const cur = st.item;
       if (st.is_playing) this.lastPlayingAt = this.now();
-      if (this.waitingForSkip(cur)) return;
+      if (st.device && st.device.id) this.lastDeviceId = st.device.id;
+      if (this.waitingForSkip(cur) || this.waitingForControl(st)) return;
 
       // 長く確かめられなかった後(誰も使っていない間の休止・Spotifyに止められていた・再起動)は、
       // その間にSpotify側で曲が進んでいる。前の記憶のまま「想定外の曲」と判断して補正すると、
@@ -1434,6 +1450,7 @@ class JamRoom {
       const qt = this.queuedTrack;
       const queuedStarted = qt && isSameTrack(cur, qt.uri) && (boundary || st.progress_ms < 10000);
 
+      if (trackChanged && !queuedStarted) this.nowItemId = null; // アプリが流した曲ではなくなった
       if (queuedStarted) {
         this.markQueuedAsPlayed();
       } else if ((boundary && this.now() > this.correctionCooldownUntil) || localFailed) {
@@ -1532,6 +1549,25 @@ class JamRoom {
       return true;
     }
     this.skipSettle = null;
+    return false;
+  }
+
+  /**
+   * 一時停止・再生・頭出しの直後も、Spotifyの返事はしばらく前の状態のままのことがある。
+   * 画面のボタンが元に戻ってちらついたり、「同じ曲がまた頭から流れた」と間違えたりしないよう、反映されるまで少し待つ
+   */
+  waitingForControl(st) {
+    const now = this.now();
+    const p = this.playSettle;
+    const s = this.seekSettle;
+    const playPending = p && now < p.until && !!st.is_playing !== p.want;
+    const seekPending = s && now < s.until && isSameTrack(st.item, this.lastTrackUri) && st.progress_ms > now - s.at + 3000;
+    if (playPending || seekPending) {
+      this.schedulePoll(SKIP_RECHECK_MS);
+      return true;
+    }
+    this.playSettle = null;
+    this.seekSettle = null;
     return false;
   }
 
@@ -1719,6 +1755,7 @@ class JamRoom {
       if (path === '/api/register-request' && method === 'POST') return this.registerRequest(body);
       if (path === '/api/playlist' && method === 'POST') return await this.setPlaylist(body);
       if (path === '/api/skip' && method === 'POST') return await this.skip();
+      if (path === '/api/host/player' && method === 'POST') return await this.hostPlayer(body);
       if (path === '/api/debug/playlist' && method === 'GET') return await this.debugPlaylist(query);
       return json({ error: 'not found' }, 404);
     } catch (e) {
@@ -2081,6 +2118,10 @@ class JamRoom {
     this.enqueueFail = null;
     this.correctionCooldownUntil = 0;
     this.skipSettle = null;
+    this.playSettle = null;
+    this.seekSettle = null;
+    this.nowItemId = null;
+    this.lastDeviceId = null;
     // Spotifyの「次に再生」に入れた曲はSpotify側に残る(APIでは消せない)。
     // リクエスト曲はリクエスト待ちに残っているので、再ログイン後にあらためて流す
     if (this.queuedTrack) {
@@ -2544,18 +2585,181 @@ class JamRoom {
     return json({ ok: true, name: this.fallback.name, count: this.fallback.tracks.length });
   }
 
-  /** スキップ。続けて押されても、前のスキップ(次の曲の投入まで)が終わってから順番に行う */
-  skip() {
-    const run = this.skipChain.then(async () => {
+  /** スキップ・戻る・一時停止・再生。続けて押されても、前の操作(次の曲の投入まで)が終わってから順番に行う */
+  control(fn) {
+    const run = this.controlChain.then(async () => {
       while (this.pollBusy) await this.busyRun;
-      return this.runExclusive(() => this.skipOne());
+      return this.runExclusive(async () => {
+        if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+        const now = this.now();
+        this.controlLog = this.controlLog.filter((at) => now - at < CALL_WINDOW_MS);
+        if (this.controlLog.length >= CONTROLS_PER_WINDOW) throw this.busyError(this.controlLog[0] + CALL_WINDOW_MS - now);
+        this.controlLog.push(now);
+        try {
+          return await fn();
+        } finally {
+          // 失敗したときも、今の本当の状態をすぐ確かめて画面を合わせる
+          this.pollAgain = false; // 操作の間に来た確認の依頼は、下の予定でまとめて行う
+          this.schedulePoll(800);
+        }
+      });
     });
-    this.skipChain = run.catch(() => {});
+    this.controlChain = run.catch(() => {});
     return run;
   }
 
+  skip() {
+    return this.control(() => this.skipOne());
+  }
+
+  /** 「再生中」の欄のボタン(スキップは /api/skip) */
+  async hostPlayer(body) {
+    const actions = {
+      pause: () => this.setPlaying(false),
+      resume: () => this.setPlaying(true),
+      back: () => this.goBack(),
+    };
+    const action = String(body.action || '');
+    if (!Object.prototype.hasOwnProperty.call(actions, action)) return json({ error: '不明な操作です' }, 400);
+    try {
+      return await this.control(actions[action]);
+    } catch (e) {
+      if (e.status === 404 && /NO_ACTIVE_DEVICE|device/i.test(String(e.message))) {
+        return json({ error: '音楽を流す端末が見つかりません。ホストのSpotifyアプリを開いて、そこで再生を始めてください' }, 409);
+      }
+      throw e;
+    }
+  }
+
+  /** 今の曲の再生位置の見込み(最後に確かめた位置に、その後の時間を足す) */
+  positionNow() {
+    const p = this.playback;
+    if (!p || !p.active) return 0;
+    const pos = (p.progressMs || 0) + (p.isPlaying ? this.now() - (p.fetchedAt || this.now()) : 0);
+    return p.track && p.track.durationMs ? Math.min(pos, p.track.durationMs) : pos;
+  }
+
+  /** ボタンを押した結果を、Spotifyへの確認を待たずに画面へ出す */
+  showPlayback(patch) {
+    const p = this.playback;
+    if (!p || !p.active) return;
+    this.playback = { ...p, progressMs: this.positionNow(), fetchedAt: this.now(), ...patch };
+  }
+
+  /** アプリから流した曲(履歴の記録)を「再生中」に出す */
+  showItem(t) {
+    this.showPlayback({
+      isPlaying: true,
+      progressMs: 0,
+      track: {
+        uri: t.uri,
+        trackId: t.local ? null : String(t.uri).split(':')[2],
+        name: t.name,
+        artists: t.artists,
+        image: t.image || null,
+        imageLarge: t.imageLarge || t.image || null,
+        durationMs: t.durationMs || null, // 分からなければ次の確認で入る
+        ...(t.local ? { local: true } : {}),
+      },
+      addedBy: t.addedBy || null,
+      owner: t.addedBy && t.clientId ? ownerKey(t.clientId) : null,
+    });
+  }
+
+  async setPlaying(want) {
+    const opts = { method: 'PUT' };
+    const onLastDevice = '/me/player/play?device_id=' + encodeURIComponent(this.lastDeviceId || '');
+    try {
+      if (!want) {
+        await this.api('/me/player/pause', opts);
+      } else if (!this.playback.active && this.lastDeviceId) {
+        await this.api(onLastDevice, opts);
+      } else {
+        try {
+          await this.api('/me/player/play', opts);
+        } catch (e) {
+          // 止めてしばらくたつと「流している端末が無い」と言われることがある。最後に流していた端末を指定してやり直す
+          if (e.status !== 404 || !this.lastDeviceId) throw e;
+          await this.api(onLastDevice, opts);
+        }
+      }
+    } catch (e) {
+      // すでにその状態のとき(Spotifyアプリ側で先に止めた等)も403になる。確認し直して画面を合わせる
+      if (e.status === 403 && !/premium/i.test(String(e.message))) return json({ ok: true });
+      throw e;
+    }
+    this.playSettle = { want, until: this.now() + SKIP_SETTLE_MS };
+    this.showPlayback({ isPlaying: want });
+    this.onChange();
+    return json({ ok: true });
+  }
+
+  /**
+   * 「戻る」。曲の頭のほうで押したら1つ前の曲、途中で押したら今の曲の頭へ戻す。
+   * 前の曲は、このアプリの再生の記録から選ぶ(Spotifyの「前へ」は、キューから流した曲を覚えていないため)
+   */
+  async goBack() {
+    const h0 = this.history[0];
+    const onH0 = !!h0 && (this.nowItemId === h0.id || sameUri(this.lastTrackUri, h0.uri));
+    const prev = onH0 ? this.history[1] : h0;
+    if (this.positionNow() > BACK_RESTART_MS || !prev) {
+      await this.api('/me/player/seek?position_ms=0', { method: 'PUT' });
+      this.seekSettle = { at: this.now(), until: this.now() + SKIP_SETTLE_MS };
+      this.lastProgressMs = 0;
+      this.showPlayback({ progressMs: 0 });
+      this.onChange();
+      return json({ ok: true, restarted: true });
+    }
+    try {
+      if (prev.local) await this.playLocal(prev);
+      else {
+        await this.api('/me/player/play', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uris: [prev.uri] }),
+        });
+      }
+    } catch (e) {
+      if (!this.isTrackRejected(e, prev)) throw e;
+      return json({ error: `前の曲「${prev.name}」は流せませんでした` }, 409);
+    }
+    // 今の曲はまだほとんど流れていない。リクエストなら、無くならないように待ちの列の先頭へ返す
+    if (onH0) {
+      this.history.shift();
+      if (h0.source === 'request' && !this.pending.some((t) => t.id === h0.id)) {
+        const { playedAt, source, ...t } = h0;
+        this.pending.unshift(t);
+        delete this.userLastPlayedAt[fairKey(t)]; // 順番もまだ使っていないことにする
+      }
+    }
+    this.startedByControl(prev);
+    this.lastPlayedBy = prev.source === 'request' ? fairKey(prev) : null;
+    this.nowItemId = prev.id;
+    this.localCheck = prev.local ? { id: prev.id, uri: prev.uri, name: prev.name, prevUri: null, at: this.now() } : null;
+    this.persist();
+    this.onChange();
+    return json({ ok: true, name: prev.name });
+  }
+
+  /** ボタンで item が流れ始めた。Spotifyの返事に反映されるまでは、前の曲と言われても「想定外の曲」と判断しない */
+  startedByControl(item) {
+    const prev = this.skipSettle ? this.skipSettle.stale : [];
+    this.skipSettle = {
+      uri: item.uri,
+      stale: [...prev, this.lastTrackUri].filter(Boolean).slice(-10),
+      until: this.now() + SKIP_SETTLE_MS,
+    };
+    this.playSettle = null;
+    this.seekSettle = null;
+    this.lastTrackUri = item.uri;
+    this.lastProgressMs = 0;
+    this.enqueuedThisTrack = 0;
+    this.showItem(item);
+  }
+
   async skipOne() {
-    if (!this.tokens) return json({ error: 'ホストがまだSpotifyにログインしていません' }, 409);
+    this.playSettle = null;
+    this.seekSettle = null;
     // スキップ前に、次の曲が未投入なら先に投入しておく(交通整理を維持するため)
     if (!this.queuedTrack) {
       const next = this.pickNext();
@@ -2569,8 +2773,6 @@ class JamRoom {
       await this.api('/me/player/next', { method: 'POST' });
       if (qt) await this.afterSkipTo(qt);
     }
-    this.pollAgain = false; // スキップの間に来た確認の依頼は、下の予定でまとめて行う
-    this.schedulePoll(800);
     return json({ ok: true });
   }
 
@@ -2579,16 +2781,8 @@ class JamRoom {
    * (待っていると、続けてスキップしたときに次の曲が無く、関係ない曲が流れてしまう)
    */
   async afterSkipTo(qt) {
-    const prev = this.skipSettle ? this.skipSettle.stale : [];
-    this.skipSettle = {
-      uri: qt.uri,
-      stale: [...prev, this.lastTrackUri].filter(Boolean).slice(-10),
-      until: this.now() + SKIP_SETTLE_MS,
-    };
     if (this.queuedTrack === qt) this.markQueuedAsPlayed();
-    this.lastTrackUri = qt.uri;
-    this.lastProgressMs = 0;
-    this.enqueuedThisTrack = 0;
+    this.startedByControl(qt);
     this.onChange();
     const next = this.queuedTrack ? null : this.pickNext();
     if (!next) return;

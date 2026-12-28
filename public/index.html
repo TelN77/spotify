@@ -34,6 +34,18 @@
     <div class="progress-wrap hidden" id="progress-wrap">
       <div class="progress-bar" id="progress-bar"></div>
     </div>
+    <!-- 再生のボタン(ホストの端末だけに出る) -->
+    <div class="np-controls hidden" id="np-controls">
+      <button class="np-btn" id="np-back" aria-label="前の曲へ戻る" title="前の曲へ戻る（曲の途中なら頭から）">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h2.6v16H5zM20 4v16L8.6 12z"/></svg>
+      </button>
+      <button class="np-btn np-main" id="np-toggle" aria-label="一時停止" title="一時停止">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="ico-pause" d="M6.5 4.5h4v15h-4zM13.5 4.5h4v15h-4z"/><path class="ico-play" d="M8 4.5v15L20 12z"/></svg>
+      </button>
+      <button class="np-btn" id="np-next" aria-label="次の曲へ" title="次の曲へ">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.4 4H19v16h-2.6zM4 4l11.4 8L4 20z"/></svg>
+      </button>
+    </div>
   </section>
 
   <!-- これから流れる順番 -->
