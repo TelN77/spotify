@@ -27,8 +27,7 @@ const handoffToken = (() => {
   try {
     const h = JSON.parse(decodeURIComponent(m[1]));
     if (!localStorage.getItem('jam.code') && typeof h.code === 'string' && h.code) localStorage.setItem('jam.code', h.code.slice(0, 200));
-    // このブラウザでまだ名前を決めていないときだけ引き継ぐ(決めてあれば、そちらを優先)
-    if (!localStorage.getItem('jam.name') && typeof h.t === 'string' && /^[0-9a-f]{32}$/.test(h.t)) token = h.t;
+    if (typeof h.t === 'string' && /^[0-9a-f]{32}$/.test(h.t)) token = h.t;
   } catch { /* 読めなければ、合言葉と名前を入れ直してもらう */ }
   history.replaceState(null, '', location.pathname);
   return token;
@@ -317,36 +316,46 @@ function handleRemoved() {
 /** ホスト画面を表示中か(同じページを #host で切り替える) */
 const isHostView = () => location.hash === '#host';
 
-/** LINEの中から来たときは、まず引き継ぎの合図をサーバーに渡して、LINEの中で使っていた名前を受け取る */
-let handoffPending = !!handoffToken; // 受け取るまでは名前を聞かない
-async function claimHandoff() {
-  if (!handoffToken) return;
+/**
+ * LINEの中から来たとき、引き継ぎの合図をサーバーに渡して、LINEの中で使っていた名前などをこのブラウザへ移す。
+ * @param name このブラウザに前から名前があるとき、その名前(LINEの中でも同じ名前だったときだけ移る)
+ * @returns 引き継げたか
+ */
+let handoffPending = !!handoffToken && !myName; // 受け取るまでは名前を聞かない
+async function claimHandoff(name) {
+  let ok = false;
   try {
     const r = await jsonFetch('/api/handoff/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: handoffToken, clientId }),
+      body: JSON.stringify({ token: handoffToken, clientId, name }),
     });
+    ok = true;
     if (typeof r.name === 'string' && r.name) {
       myName = r.name.slice(0, 40);
       localStorage.setItem('jam.name', myName);
     }
+    loadGuestStatus(); // Spotify連携も移っているかもしれない
   } catch { /* 期限切れなど。名前を入れ直してもらう */ }
   handoffPending = false;
+  return ok;
 }
 
-claimHandoff().then(() => {
+async function startWithName() {
+  if (handoffToken && !myName) await claimHandoff();
+  renderMe();
   if (!myName) {
     // ホスト画面は見るだけなので名前は聞かない(みんなの画面に移ったときに聞く)
     if (!isHostView()) showNameModal();
-  } else {
-    // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
-    registerName(myName).then((error) => {
-      if (error) showNameModal(error);
-    });
+    return;
   }
-  renderMe();
-});
+  // 以前に決めた名前を、他の人に先に使われていないか確かめて登録し直す
+  let error = await registerName(myName);
+  // 「他の人」がLINEの中の自分だったら、引き継いで1人にまとめる
+  if (error && myName && handoffToken && (await claimHandoff(myName))) error = await registerName(myName);
+  if (error) showNameModal(error);
+}
+startWithName();
 renderMe();
 
 // ---------------------------------------------------------------------------

@@ -913,6 +913,30 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     assert.strictEqual((await call('DELETE', `/api/queue/${id}`, { clientId: 'safari-cid' })).status, 200);
   });
 
+  await test('外のブラウザに前から同じ名前があっても、LINEの中の自分とまとまる(名前を聞かれない)', async () => {
+    const { r, call, advance } = handoffRoom();
+    // 何日か前に、外のブラウザで「やま」として使っていた
+    await call('POST', '/api/name', { name: 'やま', clientId: 'safari-cid' });
+    r.guests['safari-cid'] = { access_token: 'mine', name: 'Yama', id: 'yama' };
+    advance(5 * 24 * 3600 * 1000);
+    // 今日はLINEの中で「やま」を使った
+    assert.strictEqual((await call('POST', '/api/name', { name: 'やま', clientId: 'line-cid' })).status, 200);
+    await call('POST', '/api/queue', { uri: 'spotify:track:A1', name: 'A1', user: 'やま', clientId: 'line-cid' });
+    r.guests['line-cid'] = { access_token: 'other', name: 'Other', id: 'other' };
+    const token = (await call('POST', '/api/handoff', { clientId: 'line-cid' })).json.token;
+    assert.strictEqual((await call('POST', '/api/name', { name: 'やま', clientId: 'safari-cid' })).status, 409);
+    // 名前が違えばまとめない(合図も無駄にしない)
+    assert.strictEqual((await call('POST', '/api/handoff/claim', { token, clientId: 'safari-cid', name: 'べつ' })).status, 409);
+    assert.strictEqual(r.pending[0].clientId, 'line-cid');
+    const got = await call('POST', '/api/handoff/claim', { token, clientId: 'safari-cid', name: 'やま' });
+    assert.strictEqual(got.status, 200, JSON.stringify(got.json));
+    assert.strictEqual((await call('POST', '/api/name', { name: 'やま', clientId: 'safari-cid' })).status, 200);
+    assert.strictEqual(r.pending[0].clientId, 'safari-cid');
+    // 前からの自分の連携は上書きされない
+    assert.strictEqual(r.guests['safari-cid'].id, 'yama');
+    assert.ok(!r.guests['line-cid']);
+  });
+
   await test('引き継ぎの合図は1回だけ・10分だけ使える', async () => {
     const { call, advance } = handoffRoom();
     await call('POST', '/api/name', { name: 'はな', clientId: 'line-cid' });
@@ -951,6 +975,10 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     const DUR = 180000;
     const queue = [];
     let cur = { uri: 'spotify:track:F0000000000000000', start: clock };
+    // lag: スキップしても、この時間は「前の曲」と答える(本物のSpotifyの反映の遅れ)
+    let before = null;
+    let changedAt = 0;
+    const plays = [];
     let n = 0;
     const tr = (uri, name = uri.slice(-6)) => ({ id: uri.split(':')[2], uri, name, artists: [{ name: 'a' }], duration_ms: DUR, album: { images: [] } });
     const page = (prefix, count) => ({ items: Array.from({ length: count }, (_, i) => ({ track: tr(`spotify:track:${prefix}${String(i).padStart(16 - prefix.length, '0')}`) })), next: null, total: count });
@@ -975,7 +1003,8 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
           return ok({ tracks: { items: [tr(`spotify:track:S${String(Math.abs([...q].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % 1e9).padStart(15, '0')}`, q)] } });
         }
         if (p === '/me/player') {
-          return ok({ is_playing: true, progress_ms: clock - cur.start, repeat_state: 'off', item: tr(cur.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
+          const c = opts.lag && before && clock - changedAt < opts.lag ? before : cur;
+          return ok({ is_playing: true, progress_ms: clock - c.start, repeat_state: 'off', item: tr(c.uri), device: { id: 'd', name: 'phone', type: 'Smartphone' } });
         }
         if (p === '/me/player/queue' && method === 'GET') return ok({ queue: queue.map((x) => tr(x)) });
         if (p === '/me/player/queue' && method === 'POST') {
@@ -984,11 +1013,17 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
         }
         if (p === '/me/player/play' && method === 'PUT') {
           const body = JSON.parse(o.body || '{}');
-          if (body.uris && body.uris[0]) cur = { uri: body.uris[0], start: clock };
+          if (body.uris && body.uris[0]) {
+            cur = { uri: body.uris[0], start: clock };
+            plays.push(cur.uri);
+          }
           return ok();
         }
         if (p === '/me/player/next' && method === 'POST') {
+          before = cur;
+          changedAt = clock;
           cur = { uri: queue.shift() || `spotify:track:F${String(++n).padStart(15, '0')}`, start: clock };
+          plays.push(cur.uri);
           return ok();
         }
         if (p === '/me/tracks' && method === 'GET') return ok(page('L', 50));
@@ -1001,9 +1036,64 @@ const req = (overrides) => ({ method: 'GET', path: '/api/state', query: {}, body
     });
     r.tokens = { access_token: 'h', refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3 };
     const guest = (i) => ({ access_token: 'g' + i, refresh_token: 'r', expires_at: clock + 365 * 24 * 3600e3, name: 'g' + i, id: 'u' + i, scope: 'user-library-read user-library-modify playlist-read-private' });
-    return { r, calls, tick: (ms) => (clock += ms), now: () => clock, guest, queue };
+    return { r, calls, tick: (ms) => (clock += ms), now: () => clock, guest, queue, plays };
   };
   const spotifyCalls = (calls, re) => calls.filter((c) => re.test(c.call)).length;
+
+  const skipParty = async (opts) => {
+    const p = partyRoom(opts);
+    for (let i = 1; i <= 5; i++) {
+      await p.r.handle(req({ method: 'POST', path: '/api/queue', body: { uri: `spotify:track:R${i}00000000000000`, name: 'R' + i, user: 'u' + i, clientId: 'phone' + i } }));
+    }
+    await p.r.pollTick();
+    p.tick(20000);
+    await p.r.pollTick();
+    return { ...p, skip: () => p.r.handle(req({ method: 'POST', path: '/api/skip' })) };
+  };
+  const order = (plays) => plays.map((u) => u.split(':')[2].slice(0, 2));
+
+  await test('アプリのスキップを続けて押しても、リクエストの順に進む(関係ない曲や、飛ばした曲が流れない)', async () => {
+    // Spotifyの返事が遅れて、しばらく前の曲のままでも同じ
+    for (const lag of [0, 1500]) {
+      const { r, skip, plays, tick, queue } = await skipParty({ lag });
+      for (let i = 0; i < 4; i++) {
+        assert.strictEqual((await skip()).status, 200);
+        tick(800);
+        await r.pollTick();
+        tick(400);
+      }
+      for (let i = 0; i < 4; i++) {
+        tick(3000);
+        await r.pollTick();
+      }
+      assert.deepStrictEqual(order(plays), ['R1', 'R2', 'R3', 'R4'], `反映の遅れ${lag}ミリ秒`);
+      assert.deepStrictEqual(order(queue), ['R5'], '次の1曲だけがSpotifyに入っているはず');
+      assert.strictEqual(r.playback.track.uri, 'spotify:track:R400000000000000', '画面の曲が更新されない');
+      assert.strictEqual(r.history[0].name, 'R4');
+    }
+  });
+
+  await test('スキップを同時に2回押しても、1つずつ順番に進む', async () => {
+    const { skip, plays, queue, calls } = await skipParty({ lag: 1500 });
+    const before = calls.length;
+    const res = await Promise.all([skip(), skip()]);
+    assert.deepStrictEqual(res.map((x) => x.status), [200, 200]);
+    assert.deepStrictEqual(order(plays), ['R1', 'R2']);
+    assert.deepStrictEqual(order(queue), ['R3']);
+    assert.ok(calls.length - before <= 6, 'Spotifyを呼びすぎ: ' + calls.slice(before).map((c) => c.call).join(' | '));
+  });
+
+  await test('スキップに失敗したら、次の曲は「流れた」ことにならない', async () => {
+    const { r, skip, tick } = await skipParty({
+      respond: (m, p) => (p === '/me/player/next' ? { ok: false, status: 404, headers: { get: () => null }, text: async () => '{"error":{"message":"No active device found"}}', json: async () => ({}) } : null),
+    });
+    assert.ok((await skip()).status >= 400);
+    tick(1000);
+    await r.pollTick();
+    assert.strictEqual(r.queuedTrack.name, 'R1');
+    assert.strictEqual(r.pending.length, 5);
+    assert.strictEqual(r.history.length, 0);
+  });
 
   await test('検索などの閲覧は30秒に25回まで。超えたら「混み合っています」と返し、再生の見張りは止めない', async () => {
     const { r, calls, tick } = partyRoom();
