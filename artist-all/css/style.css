@@ -1,0 +1,203 @@
+/* 全曲プレイリストメーカー — スマホ優先(1カラム)。PC では中央に幅を制限して表示 */
+
+:root {
+  --bg: #121212;
+  --bg2: #1c1c1c;
+  --bg3: #2a2a2a;
+  --fg: #f5f5f5;
+  --fg-dim: #a7a7a7;
+  --accent: #1db954;
+  --accent-dark: #169c46;
+  --warn: #f0b429;
+  --danger: #e05a4e;
+  --radius: 12px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", "Segoe UI", sans-serif;
+  line-height: 1.5;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+a { color: var(--accent); }
+img { max-width: 100%; }
+.hidden { display: none !important; }
+
+/* ---------- ヘッダー ---------- */
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  padding-top: calc(10px + env(safe-area-inset-top));
+  background: var(--bg2);
+  border-bottom: 1px solid var(--bg3);
+}
+.app-header h1 { font-size: 1.05rem; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.header-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.user-name { color: var(--fg-dim); font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 35vw; }
+
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 12px 12px calc(40px + env(safe-area-inset-bottom));
+}
+
+/* ---------- カード・見出し ---------- */
+.card {
+  background: var(--bg2);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.card.center { text-align: center; }
+.card h2 { font-size: 1.1rem; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
+.step-no {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: #000; font-size: .9rem; font-weight: 700;
+  flex: none;
+}
+.note { color: var(--fg-dim); font-size: .85rem; margin: 6px 0 10px; }
+.error { color: var(--danger); }
+
+.steps { padding-left: 1.3em; }
+.steps li { margin-bottom: 10px; }
+code { background: var(--bg3); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
+.copy-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+
+/* ---------- フォーム ---------- */
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; min-width: 0; }
+input[type="text"], input[type="search"], select {
+  width: 100%;
+  font-size: 16px; /* 16px 未満だと iOS/Android で入力時に自動ズームされる */
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--bg3);
+  background: var(--bg);
+  color: var(--fg);
+}
+.field { display: block; font-size: .9rem; color: var(--fg-dim); margin-bottom: 6px; }
+.field input, .field select { margin-top: 6px; }
+
+/* ---------- ボタン(タップしやすいよう最低44px) ---------- */
+.btn {
+  min-height: 44px;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 999px;
+  background: var(--bg3);
+  color: var(--fg);
+  font-size: .95rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:disabled { opacity: .5; cursor: default; }
+.btn-primary { background: var(--accent); color: #000; }
+.btn-primary:active { background: var(--accent-dark); }
+.btn-ghost { background: transparent; border: 1px solid var(--bg3); }
+.btn-small { min-height: 36px; padding: 6px 12px; font-size: .85rem; }
+.btn-large { width: 100%; min-height: 52px; font-size: 1.05rem; margin-top: 6px; }
+
+/* ---------- アーティスト候補 ---------- */
+.candidates { list-style: none; padding: 0; margin: 0; }
+.candidate {
+  border: 1px solid var(--bg3);
+  border-radius: var(--radius);
+  padding: 10px;
+  margin-bottom: 10px;
+}
+.candidate-head { display: flex; align-items: center; gap: 12px; }
+.candidate-img, .selected img {
+  width: 64px; height: 64px; border-radius: 50%; object-fit: cover; background: var(--bg3); flex: none;
+}
+.candidate-name { font-weight: 700; font-size: 1rem; word-break: break-word; }
+.candidate-meta { font-size: .8rem; color: var(--fg-dim); }
+.candidate-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.candidate-actions .btn { flex: 1; }
+.preview { font-size: .85rem; color: var(--fg-dim); margin: 8px 0 0; padding-left: 1.2em; }
+
+.selected { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.selected .grow { flex: 1; min-width: 0; }
+
+/* ---------- まとめ ---------- */
+.summary {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 12px;
+  margin: 0 0 12px;
+  font-size: .92rem;
+}
+.summary dt { color: var(--fg-dim); }
+.summary dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.summary .total { color: var(--accent); font-size: 1.05rem; }
+.warning {
+  border-left: 4px solid var(--warn);
+  background: #2a2410;
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 10px;
+  font-size: .88rem;
+}
+
+/* ---------- 折りたたみ一覧 ---------- */
+.section { border-top: 1px solid var(--bg3); padding: 10px 0; }
+.section summary { cursor: pointer; font-weight: 700; padding: 6px 0; }
+.count { color: var(--fg-dim); font-weight: 400; }
+
+.track-list { list-style: none; padding: 0; margin: 6px 0 0; }
+.track-list.numbered { list-style: decimal; padding-left: 2.2em; }
+.track-list li { padding: 6px 0; border-bottom: 1px solid #222; font-size: .9rem; }
+.track-title { word-break: break-word; }
+.track-sub { display: block; color: var(--fg-dim); font-size: .78rem; word-break: break-word; }
+.tag {
+  display: inline-block; font-size: .72rem; padding: 0 6px; border-radius: 6px;
+  background: var(--bg3); color: var(--fg-dim); margin-left: 4px;
+}
+.tag-warn { background: #3a2f10; color: var(--warn); }
+
+.dup-group { border: 1px solid var(--bg3); border-radius: 10px; padding: 6px 10px; margin-bottom: 10px; }
+.check-row { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; }
+.check-row input[type="checkbox"] { width: 22px; height: 22px; margin-top: 2px; flex: none; accent-color: var(--accent); }
+.check-row .grow { flex: 1; min-width: 0; }
+
+/* ---------- 出力 ---------- */
+.mode-switch { display: flex; gap: 8px; margin-bottom: 12px; }
+.mode-switch label {
+  flex: 1; text-align: center; padding: 10px; border-radius: 10px; background: var(--bg3); cursor: pointer;
+}
+.mode-switch label:has(input:checked) { background: var(--accent); color: #000; font-weight: 700; }
+.mode-switch input { margin-right: 4px; }
+
+.result { margin-top: 12px; padding: 12px; border-radius: 10px; background: #10261a; }
+.result.error-box { background: #2e1513; }
+
+/* ---------- 処理中・通知 ---------- */
+.overlay {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, .7);
+  display: flex; align-items: center; justify-content: center; z-index: 10; padding: 20px;
+}
+.progress-box { background: var(--bg2); padding: 24px; border-radius: var(--radius); text-align: center; max-width: 320px; width: 100%; }
+.spinner {
+  width: 36px; height: 36px; margin: 0 auto 12px;
+  border: 4px solid var(--bg3); border-top-color: var(--accent); border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.toast {
+  position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  background: var(--bg3); color: var(--fg); padding: 10px 16px; border-radius: 999px; z-index: 20;
+  max-width: 90vw; font-size: .9rem;
+}
