@@ -385,13 +385,14 @@ function connectHtml() {
     ? `<div class="muted reg-hint">✅ ホストに登録をお願い済みです。ホストが登録したら、上の「Spotifyと連携する」をもう一度押してください。</div>`
     : `<div class="muted reg-hint">「登録されていません」と出た人は、ホストに登録してもらう必要があります。<br>
         <button class="btn btn-small" data-open-register>📩 メールアドレスを送って登録をお願いする</button></div>`;
-  const lineHint = inLine
+  const browserHint = inLine
     ? `<div class="muted reg-hint">⚠️ LINEの中だと連携できないことがあります。<a href="#" data-open-external>外のブラウザで開く</a></div>`
-    : '';
+    : `<div class="muted reg-hint">📱 うまくいかないときは、SafariやChromeなどのブラウザアプリで開いてください（他のアプリの中だと連携できないことがあります）。</div>`;
   return `
     <p class="muted">自分のSpotifyアカウントと連携すると、お気に入りや自分のプレイリストから曲を選べます。</p>
-    ${lineHint}
+    ${inLine ? browserHint : ''}
     <a class="btn btn-primary" href="${esc(guestLoginUrl())}">Spotifyと連携する</a>
+    ${inLine ? '' : browserHint}
     ${hint}`;
 }
 

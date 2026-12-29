@@ -360,6 +360,7 @@ input[type="email"], input[type="password"] {
 .connected-bar b { color: var(--text); }
 .reg-hint { margin-top: 12px; font-size: 0.78rem; }
 .reg-hint .btn { margin-top: 6px; }
+.modal-box .browser-note { margin: 14px 0 0; line-height: 1.6; }
 
 /* ホスト画面: 消す曲が無いときの「リクエストを全部消す」 */
 #clear-requests-btn:disabled { opacity: 0.45; }

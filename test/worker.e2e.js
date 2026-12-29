@@ -368,6 +368,9 @@ async function main() {
   } catch { /* 空いている */ }
   const persistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jam-e2e-'));
   let worker = startServer(TARGET, persistDir);
+  // 準備(ログイン・プレイリストの設定など)の間は曲を進めない。
+  // 準備に時間がかかると、リクエストの前にプレイリストの曲が流れ始めて、結果が毎回変わってしまうため
+  player.hold = true;
 
   try {
     await waitForWorker(worker);
@@ -473,9 +476,9 @@ async function main() {
     });
 
     await step('リクエストを追加できる', async () => {
-      // 友だちがリクエストを始める時点では、ホストのSpotifyで曲が流れている。
-      // (起動に時間がかかって最初の曲が終わっていると、偽のSpotifyが「停止中」になり、結果が毎回変わってしまうため)
+      // 友だちがリクエストを始める時点では、ホストのSpotifyで曲が流れている
       player.current = { uri: 'spotify:track:start', startedAt: Date.now() };
+      player.hold = false;
       const add = (n, user, clientId) =>
         api('/api/queue', { method: 'POST', body: JSON.stringify({ uri: 'spotify:track:' + n, name: n, user, clientId }) });
       for (const [n, u, c] of [['A1', 'taro', 'c1'], ['A2', 'taro', 'c1'], ['B1', 'hana', 'c2']]) {
